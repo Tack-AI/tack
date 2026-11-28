@@ -65,6 +65,11 @@ How the ACP interfaces Tack implements show up in IDEA:
 - **Model selector**: model list from the provider catalog.
 - **Thinking-effort selector**: provided per the model's `thinkingLevelMap`.
 - Session loading: `session/load` supports history replay.
+- Tool output: sent as a fenced code block (```` ``` ````). JetBrains
+  renders tool text as Markdown, so unfenced output would be reinterpreted —
+  a `---` separator in shell output promotes the preceding lines to a setext
+  heading (the "giant font" symptom), `*`/`` ` ``/`-` become emphasis, code
+  spans and lists. Fencing keeps the output verbatim.
 
 ## MCP integration (optional)
 

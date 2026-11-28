@@ -4,6 +4,18 @@ All notable changes to Tack are documented here. The format follows
 `## [x.y.z]` version headers so `/changelog` and the startup "what's new"
 notice can parse entries (same convention as TS pi).
 
+## [Unreleased]
+
+### Fixed
+
+- **ACP tool output no longer distorted by Markdown clients**: tool results are
+  sent as a fenced code block. JetBrains AI Chat renders ACP text
+  content as Markdown, so raw shell/file output was reparsed — a `---`
+  separator promoted the preceding lines to a setext heading (the oversized
+  bold text in the chat), `docs/*.md` opened runaway italics, and indented
+  lines became nested code blocks. The fence is longer than any backtick run
+  in the payload, so outputs containing code fences round-trip.
+
 ## [1.0.22] - 2026-11-27
 
 ### Added

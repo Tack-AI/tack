@@ -53,6 +53,37 @@ fn result_text(result: &tack_agent_core::AgentToolResult) -> String {
         .join("\n")
 }
 
+/// Wrap tool output in a fenced code block before it reaches the client.
+///
+/// ACP leaves text rendering to the client, and some render it as Markdown
+/// (JetBrains AI Chat does). Raw command/file output is full of
+/// Markdown-active syntax: a `---` separator promotes the lines above it to a
+/// setext heading (bold, ~1.5x body size — the "huge font" bug), `docs/*.md`
+/// opens runaway emphasis, leading `-`/`+` become list items, indented lines
+/// become nested code blocks. Fencing keeps the payload verbatim in Markdown
+/// clients and is plain text for clients that don't parse Markdown.
+///
+/// The fence is one backtick longer than any run inside `text`, so outputs that
+/// contain their own code fences still round-trip.
+fn fenced_output(text: &str) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    let mut longest_run = 0;
+    let mut current_run = 0;
+    for ch in text.chars() {
+        if ch == '`' {
+            current_run += 1;
+            longest_run = longest_run.max(current_run);
+        } else {
+            current_run = 0;
+        }
+    }
+    let fence = "`".repeat(longest_run.max(2) + 1);
+    let newline = if text.ends_with('\n') { "" } else { "\n" };
+    format!("{fence}\n{text}{newline}{fence}")
+}
+
 /// Convert an agent event into zero or more session updates.
 pub fn event_to_updates(event: &AgentEvent) -> Vec<SessionUpdate> {
     match event {
@@ -97,7 +128,7 @@ pub fn event_to_updates(event: &AgentEvent) -> Vec<SessionUpdate> {
                 ToolCallUpdateFields::new()
                     .status(ToolCallStatus::InProgress)
                     .content(vec![ToolCallContent::from(ContentBlock::Text(
-                        TextContent::new(text),
+                        TextContent::new(fenced_output(&text)),
                     ))]),
             ))]
         }
@@ -116,7 +147,7 @@ pub fn event_to_updates(event: &AgentEvent) -> Vec<SessionUpdate> {
                         ToolCallStatus::Completed
                     })
                     .content(vec![ToolCallContent::from(ContentBlock::Text(
-                        TextContent::new(result_text(result)),
+                        TextContent::new(fenced_output(&result_text(result))),
                     ))])
                     .raw_output(result.details.clone()),
             ))]
@@ -212,4 +243,60 @@ pub fn replay_updates_for_messages(
         }
     }
     updates
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn fences_plain_output() {
+        let out = fenced_output("== check 1\n---\nchecks complete");
+        assert_eq!(out, "```\n== check 1\n---\nchecks complete\n```");
+    }
+
+    #[test]
+    fn fence_outgrows_backtick_runs() {
+        // Output that already contains a fenced block must not close ours early.
+        let out = fenced_output("before\n```\ninner\n```\nafter");
+        assert!(out.starts_with("````\n"));
+        assert!(out.ends_with("\n````"));
+    }
+
+    #[test]
+    fn empty_output_stays_empty() {
+        assert_eq!(fenced_output(""), "");
+    }
+
+    #[test]
+    fn tool_result_end_update_is_fenced() {
+        let result = tack_agent_core::AgentToolResult {
+            content: vec![tack_ai::InputContentBlock::text("ok\n---\nstill ok")],
+            details: serde_json::Value::Null,
+            usage: None,
+            terminate: false,
+            added_tool_names: None,
+        };
+        let event = AgentEvent::ToolExecutionEnd {
+            tool_call_id: "t1".into(),
+            tool_name: "bash".into(),
+            result,
+            is_error: false,
+        };
+        let updates = event_to_updates(&event);
+        let SessionUpdate::ToolCallUpdate(update) = &updates[0] else {
+            panic!("expected a tool call update");
+        };
+        let Some(ToolCallContent::Content(content)) =
+            update.fields.content.as_ref().and_then(|c| c.first())
+        else {
+            panic!("expected text content");
+        };
+        let ContentBlock::Text(text) = &content.content else {
+            panic!("expected a text block");
+        };
+        assert!(text.text.starts_with("```\n"));
+    }
 }
