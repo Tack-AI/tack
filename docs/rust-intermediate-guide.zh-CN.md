@@ -1089,3 +1089,5 @@ cargo +nightly fuzz run session_line
 - [cargo-fuzz](https://rust-fuzz.github.io/book/cargo-fuzz.html)
 
 每读完一章参考资料，就回到代码中找到 Tack 使用该概念的一个位置、它保护的一个不变量，以及不变量被破坏时会失败的一个测试。
+
+准备应用这套流程时，继续阅读[《首个 PR 实战工作坊》](first-pr-workshop.zh-CN.md)，并把[《调试与故障定位手册》](debugging-guide.zh-CN.md)留在手边按症状排障。

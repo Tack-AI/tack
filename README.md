@@ -306,6 +306,8 @@ Chinese (language policy: [CONTRIBUTING.md](CONTRIBUTING.md)).
 | **[docs/onboarding.md](docs/onboarding.md)** | New-developer onboarding: source reading route, feature→code lookup, mermaid diagrams |
 | **[docs/rust-learning-guide.md](docs/rust-learning-guide.md)** | Project-based Rust beginner tutorial: language fundamentals, ownership, async, tests and first contribution |
 | **[docs/rust-intermediate-guide.md](docs/rust-intermediate-guide.md)** | Intermediate Rust with Tack: contracts, decorators, cancellation, migration, property tests, benchmarks and a capstone |
+| **[docs/first-pr-workshop.md](docs/first-pr-workshop.md)** | Guided first-PR projects: focused tests, a historical regression lab, review feedback and PR verification |
+| **[docs/debugging-guide.md](docs/debugging-guide.md)** | Symptom-oriented debugging for Rust, tests, async streams, providers, sessions, platforms and CI |
 | [docs/architecture.md](docs/architecture.md) | Internal architecture (crate layering, streaming model, hooks, renderers) |
 | [docs/providers.md](docs/providers.md) | Provider auth deep dives (Bedrock SigV4, Vertex ADC), custom provider schema |
 | [docs/directories.md](docs/directories.md) | Directory & resource loading order |

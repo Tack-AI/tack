@@ -1287,3 +1287,7 @@ Use these after the relevant chapter, rather than reading everything upfront:
 Return to the code after each reference chapter and identify one place where
 Tack uses the concept, one invariant it protects, and one test that would fail
 if the invariant were broken.
+
+When you are ready to apply the workflow, continue with the
+[First-PR Workshop](first-pr-workshop.md) and keep the
+[Debugging Guide](debugging-guide.md) nearby for symptom-oriented troubleshooting.

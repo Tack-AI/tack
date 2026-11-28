@@ -139,6 +139,10 @@ New to the codebase? Start here:
   Rust beginner tutorial, from language fundamentals to a first tested change.
 - [`docs/rust-intermediate-guide.md`](docs/rust-intermediate-guide.md) —
   intermediate Rust through Tack contracts, async behavior, testing and benchmarks.
+- [`docs/first-pr-workshop.md`](docs/first-pr-workshop.md) — guided test and
+  regression projects covering the complete contribution workflow.
+- [`docs/debugging-guide.md`](docs/debugging-guide.md) — symptom-oriented
+  troubleshooting for compiler, async, provider, session, platform and CI failures.
 - [`docs/onboarding.md`](docs/onboarding.md) — guided tour of the workspace.
 - [`docs/architecture.md`](docs/architecture.md) — how the nine crates
   (`tack-ai`, `tack-agent-core`, `tack-session`, `tack-tools`, `tack-tui`,

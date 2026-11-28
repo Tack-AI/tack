@@ -15,8 +15,10 @@ For developers touching Tack for the first time. After reading this doc you shou
 > a project-based tutorial covering setup, language fundamentals, ownership,
 > traits, async, testing and a first test-only change. Then continue with the
 > [Rust Intermediate Guide](rust-intermediate-guide.md) for contracts,
-> decorators, cancellation, migration, property tests and benchmarks. Return
-> here for the feature-oriented source map.
+> decorators, cancellation, migration, property tests and benchmarks. For guided
+> contribution practice and troubleshooting, continue with the
+> [First-PR Workshop](first-pr-workshop.md) and [Debugging Guide](debugging-guide.md).
+> Return here for the feature-oriented source map.
 
 ---
 
