@@ -11,6 +11,10 @@
 > 前提：`cargo build` 能过（rust-toolchain.toml 已钉版本）。
 > 先跑一遍再读代码：`cargo run -- --print "列出当前目录文件"`（print 模式，最短全链路）。
 
+> **Rust 本身也是新手？** 先读[《用 Tack 学 Rust》](rust-learning-guide.zh-CN.md)，
+> 这份项目实战教程覆盖环境搭建、语言基础、所有权、trait、async、测试和
+> 第一次 test-only 修改。之后回到这里查看面向功能的源码地图。
+
 ---
 
 ## 一、30 秒全景

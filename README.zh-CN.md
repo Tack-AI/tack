@@ -285,6 +285,7 @@ project（`<project>/.pi/settings.json`，受信任门控）—— 深度合并�
 | **[docs/features.zh-CN.md](docs/features.zh-CN.md)** | Tack 超出 TS pi 的全部功能 —— 每个功能怎么用、怎么关 |
 | **[docs/configuration.zh-CN.md](docs/configuration.zh-CN.md)** | 配置参考：每个 settings 键、环境变量、CLI 标志、优先级 |
 | **[docs/onboarding.zh-CN.md](docs/onboarding.zh-CN.md)** | 新开发者上手：源码阅读路线、功能→代码速查表、mermaid 图 |
+| **[docs/rust-learning-guide.zh-CN.md](docs/rust-learning-guide.zh-CN.md)** | 基于真实项目的 Rust 新手教程：语言基础、所有权、async、测试与第一次贡献 |
 | [docs/architecture.zh-CN.md](docs/architecture.zh-CN.md) | 内部架构（crate 分层、流式模型、hooks、渲染器） |
 | [docs/providers.zh-CN.md](docs/providers.zh-CN.md) | Provider 认证深入（Bedrock SigV4、Vertex ADC）、自定义 provider schema |
 | [docs/directories.zh-CN.md](docs/directories.zh-CN.md) | 目录与资源加载顺序 |

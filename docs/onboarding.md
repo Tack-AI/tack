@@ -11,6 +11,11 @@ For developers touching Tack for the first time. After reading this doc you shou
 > Prerequisite: `cargo build` passes (rust-toolchain.toml pins the version).
 > Run it once before reading code: `cargo run -- --print "list the files in the current directory"` (print mode — the shortest end-to-end path).
 
+> **New to Rust itself?** Start with [Learn Rust with Tack](rust-learning-guide.md),
+> a project-based tutorial covering setup, language fundamentals, ownership,
+> traits, async, testing and a first test-only change. Return here for the
+> feature-oriented source map.
+
 ---
 
 ## 1. The 30-Second Overview

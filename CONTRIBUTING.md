@@ -135,6 +135,8 @@ encouraged. Note platform coverage in your PR description.
 
 New to the codebase? Start here:
 
+- [`docs/rust-learning-guide.md`](docs/rust-learning-guide.md) — project-based
+  Rust beginner tutorial, from language fundamentals to a first tested change.
 - [`docs/onboarding.md`](docs/onboarding.md) — guided tour of the workspace.
 - [`docs/architecture.md`](docs/architecture.md) — how the nine crates
   (`tack-ai`, `tack-agent-core`, `tack-session`, `tack-tools`, `tack-tui`,

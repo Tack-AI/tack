@@ -304,6 +304,7 @@ Chinese (language policy: [CONTRIBUTING.md](CONTRIBUTING.md)).
 | **[docs/features.md](docs/features.md)** | Everything Tack adds over TS pi — how to use each feature and how to turn it off |
 | **[docs/configuration.md](docs/configuration.md)** | Configuration reference: every settings key, env var, CLI flag, precedence |
 | **[docs/onboarding.md](docs/onboarding.md)** | New-developer onboarding: source reading route, feature→code lookup, mermaid diagrams |
+| **[docs/rust-learning-guide.md](docs/rust-learning-guide.md)** | Project-based Rust beginner tutorial: language fundamentals, ownership, async, tests and first contribution |
 | [docs/architecture.md](docs/architecture.md) | Internal architecture (crate layering, streaming model, hooks, renderers) |
 | [docs/providers.md](docs/providers.md) | Provider auth deep dives (Bedrock SigV4, Vertex ADC), custom provider schema |
 | [docs/directories.md](docs/directories.md) | Directory & resource loading order |
