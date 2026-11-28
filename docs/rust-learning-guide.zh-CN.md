@@ -1392,3 +1392,5 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
 - [Rust 编译器错误索引](https://doc.rust-lang.org/error_codes/error-index.html)
 
 当 Rust Book 与大型项目之间显得脱节时，就回到 Tack 的一个小函数和一个小测试。这个反馈循环正是本教程的核心。
+
+完成练习后，继续阅读[《用 Tack 进阶 Rust》](rust-intermediate-guide.zh-CN.md)，学习契约、装饰器、取消、迁移、属性测试和有测量的修改。

@@ -1646,3 +1646,7 @@ finish before touching Tack:
 
 When the Book and a large project feel disconnected, return to one small Tack
 function and one test. That feedback loop is the purpose of this guide.
+
+After completing the exercises, continue with the
+[Rust Intermediate Guide](rust-intermediate-guide.md) to study contracts,
+decorators, cancellation, migration, property tests and measured changes.

@@ -13,7 +13,9 @@
 
 > **Rust 本身也是新手？** 先读[《用 Tack 学 Rust》](rust-learning-guide.zh-CN.md)，
 > 这份项目实战教程覆盖环境搭建、语言基础、所有权、trait、async、测试和
-> 第一次 test-only 修改。之后回到这里查看面向功能的源码地图。
+> 第一次 test-only 修改；再继续阅读[《Rust 进阶教程》](rust-intermediate-guide.zh-CN.md)，
+> 学习契约、装饰器、取消、迁移、属性测试和 benchmark。之后回到这里查看
+> 面向功能的源码地图。
 
 ---
 

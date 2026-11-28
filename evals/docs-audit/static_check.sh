@@ -62,10 +62,12 @@ HOOKS_MD=docs/hooks.md
 #   --nocapture                                            : 同一教程中的 Rust test harness flag
 #   --help                                                 : clap 自动生成的通用 help flag；教程也
 #                                                            将它用于 Cargo 命令
+#   --bench --features --no-default-features               : rust-intermediate-guide.md
+#                                                            中的 Cargo bench/feature 检查 flag
 # Doc flags that are not tack's own CLI flags: cargo/rustup flags used in
 # build instructions, and CodeBuddy CLI flags (`codebuddy` is the external
 # tool tack embeds — docs/codebuddy.md and features.md describe ITS flags).
-EXCLUDE_DOC_FLAGS="--all --all-targets --allowed --depth --example --extension --generate-notes --get --git-dir --hard --input-format --locked --no-extensions --oneline --output-format --package --path --plan --release --rpc --stdio --workspace --effort --include-partial-messages --permission-mode --setting-sources --strict-mcp-config --system-prompt --tools --no-install-recommends --pids-limit --cpus --memory --doc --manifest-path --quiet --format-version --help --lib --list --no-deps --nocapture --profile --test"
+EXCLUDE_DOC_FLAGS="--all --all-targets --allowed --depth --example --extension --generate-notes --get --git-dir --hard --input-format --locked --no-extensions --oneline --output-format --package --path --plan --release --rpc --stdio --workspace --effort --include-partial-messages --permission-mode --setting-sources --strict-mcp-config --system-prompt --tools --no-install-recommends --pids-limit --cpus --memory --doc --manifest-path --quiet --format-version --help --lib --list --no-deps --nocapture --profile --test --bench --features --no-default-features"
 
 # Implemented-but-undocumented settings keys we deliberately do not warn about:
 # (none currently — shellPath/appendSystemPrompt are documented in configuration.md)

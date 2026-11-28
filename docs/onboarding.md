@@ -13,8 +13,10 @@ For developers touching Tack for the first time. After reading this doc you shou
 
 > **New to Rust itself?** Start with [Learn Rust with Tack](rust-learning-guide.md),
 > a project-based tutorial covering setup, language fundamentals, ownership,
-> traits, async, testing and a first test-only change. Return here for the
-> feature-oriented source map.
+> traits, async, testing and a first test-only change. Then continue with the
+> [Rust Intermediate Guide](rust-intermediate-guide.md) for contracts,
+> decorators, cancellation, migration, property tests and benchmarks. Return
+> here for the feature-oriented source map.
 
 ---
 
