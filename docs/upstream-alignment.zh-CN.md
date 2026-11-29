@@ -11,8 +11,10 @@
 | --- | --- |
 | 上游仓库 | `/data/github/pi`（origin: earendil-works/pi） |
 | 对齐到的 commit | `10d1ad621f9dc4b6c441221f14057a770d1d0fa2`（2026-09-21，`feat: add transactional replicated state`） |
+| 已审阅到的 commit | `356d346e48a8c88f59e92981b20ffe30245cc39f`（2026-11-28，`feat(mcp,coding-agent): support the stateless MCP protocol 2026-07-28`） |
 | 对齐日期 | 2026-09-21 |
-| Tack 版本 | v1.0.9 之后（未发布） |
+| Tack 版本 | v1.0.22+（未发布） |
+| 范围决策 | 不开发 Code Mode（2026-11-28）；见 2026-11-28 预审 |
 
 ## 同步流程
 
@@ -30,6 +32,169 @@
    npm 包转换（`npm pack @earendil-works/pi-ai@latest`，数据在
    `dist/providers/data/*.json`），注意发布后合入的路由规则需手工叠加
    （见 2026-09-08 的 Copilot 条目）。
+
+## 2026-11-28 上游增量预审（9c4652688 → 356d346e4）
+
+本次是**第二次针对性预审，不是已完成的对齐批次**。审阅范围覆盖各主线包的
+`v1.6.1`/`v1.7.0` 与未发布 changelog，并在当前工作树做定点代码核对；没有逐条审阅
+全部 861 个 commit。因此对齐基线仍保持 `10d1ad621`，未完成项统一收敛到下文
+「合并待办」。
+
+| 项 | 值 |
+| --- | --- |
+| 审阅目标 | `356d346e48a8c88f59e92981b20ffe30245cc39f`（2026-11-28，`feat(mcp,coding-agent): support the stateless MCP protocol 2026-07-28`） |
+| 距 `9c4652688` 的增量 | 861 commits，非 merge 738：`p3` 360、`chord` 239、`coding-agent` 48、`ai` 47、`p2` 27、`tui` 10、`env` 5、`mcp` 3、`durable` 1 |
+| 审阅时 Tack 版本 | v1.0.22+（`6da9f01`） |
+| 验证程度 | changelog/源码对比 + 定点代码阅读；无真实 provider 或真实终端验证 |
+
+增量主要由实验性 `p3`/`chord` 占据（738 个非 merge commit 中 599 个）。稳定主线约
+113 个带 scope 的 commit，集中在 provider 兼容与缓存；除 MCP 外没有新增架构面。
+
+### 范围决策：不开发 Code Mode
+
+Tack 不开发 Code Mode。这撤销 2026-11-22 批次中的「非持久 Code Mode MVP」候选、
+该批次的交付顺序第 6 项，以及兼容约束第 5 项。本地实验
+（`6c330d3 feat(tools): add opt-in codemode programmatic tool composition`）未合入，
+保持在外。
+
+需要保持一致的连带约束：
+
+- MCP `exposure: "codemode"` / `"codemode-deferred"` 继续映射到 `"deferred"`；
+  `docs/configuration.md` 已如此说明。
+- `pi-image` / `pi-decision` 在上游只能通过 Code Mode 触达。没有 Code Mode 时，需要先有
+  普通工具形态才值得移植，因此不进入本待办。
+- 上游的「durable Code Mode replay」同样不进入后续计划。
+
+### Provider 与工具正确性候选（小改动，集中成批）
+
+| 上游 commit | 候选 | Tack 现状 | 成本 |
+| --- | --- | --- | --- |
+| `c717e647d` | MCP：把以字符串回显的数字 request id 匹配上 | rmcp 3.9 自己做 request-id 匹配；用 fixture 验证，不要重新实现。 | S |
+| `12286` | Copilot Responses 的 strict 语义：未启用 JSON-schema 受限采样的工具显式发 `strict: false`，启用的发 `strict: true` | `openai_responses.rs:434` 在不支持 strict 时直接省略 `strict` 字段，而 Copilot 把缺省当 strict——正是上游修的 bug。先按 flavor 验证，再显式发出布尔值。 | S |
+| `12269` + `12361` + `12437` | Codex/OpenAI 思考连续性：level 变化以 `configuration_update` item 发送，首轮用选中 level，effort 固定为初始选择 | `openai_responses.rs` 每次请求都设置顶层 `reasoning.effort`，没有 `configuration_update` item，因此每次切换 level 都会让缓存前缀失效。 | M |
+| `ede8bdca0` + `12418` | Copilot `openai-completions` 的 `reasoning_opaque` 回放，以及跨轮 reasoning 状态 | Tack 会回放 `reasoning_details`/`reasoning_content`；验证 Copilot 的不透明字段不会丢失（否则静默丢思考状态）。 | S–M |
+| `12227` + `12206` + `12240` + `12407` + `12434` + `12455` | 重试补充：Anthropic 流内 `api_error`、`finish_reason: "error"`、OpenRouter 带失败 `native_finish_reason` 的空 stop、网关部分响应措辞、Cloudflare 525、"request rate increased too quickly" | 第三批已落地早期模式；这些是同一组分类表里的追加条目。 | S |
+| `12438` | overflow 检测不得命中更长标识符内部（`plugin_request_too_large`） | Tack 的 `overflow.rs` 目前做子串匹配；为新增与已有标记都加 token 边界锚定。 | S |
+| `12502` | 把 HTTP 错误响应也报给 `after_provider_response`，每个重试尝试各报一次 | `provider_events.rs` 包在 stream 外层，只在 adapter 自己的重试循环结束后发一次，带 `stopReason`/`errorMessage` 但没有 HTTP status/headers。扩展看不到 `retry-after`，也看不到失败的那几次尝试。 | S |
+| `12523` + `12164` | 所有模式下都报告非法 `models.json` 与无法解析的 `!command` 凭据 | Tack 有意容忍畸形 settings（第七批已记录差异）。给 print/RPC/ACP 增加逐字段诊断，但不要把容忍改成硬失败。 | S–M |
+| `10585` + `12452` + `8209929fb` | 完整输出临时文件写不了时不得丢掉已截断输出，并报告原因 | `accumulator.rs` 仅在 persist 成功时设置 `full_output_path`，`bash.rs` 随后会打印空的 `Full output: `。保留文本并增加原因字段。 | S |
+| `11861` | Prompt template 参数引号：词内撇号、未闭合引号、转义引号 | `parse_command_args()` 遇到任何 `'`/`"` 就开引号，`doesn't` 会吞掉整行，`\"` 无法转义。按修复后的 parser 直接移植。 | S |
+| `12446` | `wl-copy` 需显式 `text/plain` MIME | `clipboard.rs` 调 `wl-copy` 不带参数；Klipper 等管理器会丢弃 MIME 嗅探出的 `application/x-ruby` 之类猜测。 | S |
+| `#9442`（`1.5.1`） | `compat.promptCacheKeyMode`（`auto`/`enabled`/`disabled`） | Tack 只要存在 session id 就总发 `prompt_cache_key`；拒绝该字段的端点没有开关。 | S |
+| `#12321`（未发布） | Google API 的 `compat.supportsStrictMode`；带前缀的 Gemini 3+ id 也要拿到 strict tools、tool-call id、function response 内图片 | 前缀部分已覆盖（`gemini_major_version()` 不锚定匹配 `vendor-gemini-4-argon`）。缺的是 id 不带版本号的 Gemini 3+ 模型所需的 `compat.supportsStrictMode` 覆盖开关。 | S |
+| `#10741`（已落地） | 非 OpenAI 的 OpenAI 兼容 host 使用 `system` role | 已在 2026-11-22 第二批落地；上游 1.6.0 再次确认。无需动作。 | — |
+
+### 值得集中成批的 TUI、平台与小修
+
+| 上游 commit | 候选 | Tack 现状 |
+| --- | --- | --- |
+| `12548` + `12597` + `ed0f27d62` | Kitty 图片：signed 32-bit id（Konsole）、regular 模式追加时不做全量重绘、全量重绘后图片仍有效 | `tack-tui/src/image.rs` 负责分配 id，主屏在追加时会清屏；验证 id 范围与 regular 模式的清屏路径。 |
+| `12279` | `/tree` 导航不得把分支 prompt 重复加进 Up 箭头历史 | Tack 的 tree 命令似乎不碰 prompt history；先验证，不要照搬。 |
+| `27157503e` + `12518` + `b882d08f3` | follow-up 提交应用已打开的 autocomplete；快捷键提示使用配置后的按键 | Tack 按键可重绑；验证 follow-up 提交路径与 `!` 取消提示。 |
+| `12634` + `12553` + `12408` | WSL 检测回退 `/proc/version`、Windows Ctrl+Break 关闭、通过 `git var GIT_SHELL_PATH` 发现 Git Bash | 第四批覆盖 SIGHUP/SIGTERM/`CTRL_CLOSE_EVENT`，但不含 Ctrl+Break；Windows 找 Git Bash 仍按 PATH 顺序。 |
+| `#11738`（`1.5.1`） | steering/follow-up 消息里的图片与空闲 prompt 一样缩放 | 检查 `tack-ai/src/images.rs` 是否也作用于 steering 路径。 |
+| `#12324` | Mermaid 图宽于终端时提示需要多少列 | Tack 已能渲染 Mermaid；这是一行提示，随下方 Mermaid 升级一起落地。 |
+
+### 功能与架构候选
+
+| 优先级 | 上游 commit / 来源 | 候选与建议形态 | 成本 |
+| --- | --- | --- | --- |
+| 高——协议对齐 | `356d346e4` | **MCP `2026-07-28` 无状态修订版。** 先试 `initialize`，旧 server 无感知；只有拒绝 `initialize` 的 server 才切到 `server/discover`；`mcp.json` 增加 `protocol: "auto"` / `"2026-07-28"`；支持多轮往返请求与 `Mcp-Method`/`Mcp-Name`/`Mcp-Param-*` 头。rmcp 3.9 已提供 `ProtocolVersion::V_2026_07_28`（`has_initialize() == false`），并保留 `LATEST_WITH_INITIALIZE = 2025-11-25`，因此这是 client 接线 + 配置，不是重新实现协议。 | M |
+| 高——成本 | `c596d09d9` + `3390bd936` + `1.6.x` 的 idle 策略 | **Prompt cache warming。** 默认 `cacheWarming: "idle"`（两次运行之间也可为划算的刷新保温至多 30 分钟），`"streaming"` 保留旧行为 opt-in，连续保温合并成一行 `Cache warmed: $…`，并用 `disableContinuation` 保证保温不触碰 message thread。Tack 完全没有；真正的工作量在策略（按 provider/model 判定资格、成本估算、预算）。 | L |
+| 高——延迟 | `a758f3ae4` + `11545` | **Anthropic message threads。** 有效时只发新增消息，早先 context/tool 变化后回退完整请求，清理 per-session 资源，并让保温/摘要不碰 thread。Tack 没有 Anthropic 侧 continuation 状态。 | L |
+| 中——缓存 | `12316` | **thinking level 与工具变化时保留 Copilot prompt cache。** 支持的 Claude 5.x 在工具变化时、GPT-6 在 effort 变化时保留缓存，Copilot Claude 获得 cache warming。延续第七批 affinity 工作；需要 provider 的 `configuration_update` 与 inline-tool 路径。 | M |
+| 中——终端集成 | `cf419553d` + `145785f0d` + `dd71a6fc7` | **Program Resume Protocol（OSC 7577）。** 对设置了 `OSC7577_TOKEN` 的终端上报 `tack --session <id>`，按原样重复 `--agent-dir` 与限制类 flag，并从所有子进程环境中去掉该 token。Tack 已有 `--agent-dir`；缺的是协议上报与 flag 回放。 | M |
+| 中——终端集成 | `12439` + `12487` + `12490` + `#11816` | **Program status（OSC 7501）。** 启动期对话框（项目信任、首次设置、session 目录缺失）上报 blocked + `kind=permission`；扩展对话框支持 `blockedKind`；关闭一个 overlay 不影响其他仍阻塞的问题。Tack 不发 OSC 7501。 | M |
+| 中——通知 | `1.6.1` 的 notices 拆分 + reasoning-drop 诊断 | **每个 transcript notice 一个设置**（`notices.cacheMisses`、`.cacheWarming`、`.compactionCosts`、`.reasoningDrops`），`showCacheMissNotices` 迁移到四项；再加带原因的 OpenAI reasoning-drop 诊断（`prefix_mismatch`、`organization_mismatch`），且仅当丢弃数比上次响应更多时显示。Tack 只有 `showCacheMissNotices`。 | M |
+| 中——模型 | `fb0fe8235`（v1.7.0 数据）+ `#11773` + `9627ebab8` | **目录刷新 + 数据所需的 host 迁移。** GPT-6.2 Astra/Sol 及其默认值、Claude Opus 5.5/Fable 5.2、Gemini 4 thinking map、GLM 5.3、MiniMax-M3、Kimi K2.7/K3.1、`deepseek-v4.1`、下线模型（gpt-5-chat-latest、Groq llama、devstral/pixtral、Together）、Qwen Token Plan 按 plan 的 key 与新网关、models.dev 的 Ant Ling（`thinkingFormat: "ant-ling"` 作为废弃别名）、Google `supportsStrictMode`、`promptCacheKeyMode`、图片输入元数据。 | M–L |
+| 中——会话 | `#11975`（`1.5.2`） | **目录已消失的 session 也能 fork**（`Continue`/`Fork`/`Cancel`），并修复 `/import` 留下重复副本。移植前先验证 Tack 当前的缺失 cwd 提示。 | M |
+| 中——凭据/CLI | `1.5.1` | **Shell 凭据命令**：`tack auth login <provider>` / `auth logout <provider>`，支持 API-key 与无浏览器选项，不启动 session；Radius 登录同时配置其 MCP server。 | S–M |
+| 后期——TUI | `#8158` + `#12324` | **Mermaid 升级**：饼图、作者自定义样式、可点击标签、branch/compaction 摘要内的图、宽度提示。Tack 的 `tack-tui` 已能渲染 Mermaid。 | M |
+| 后期——打包 | `#11707` + `#11711` | `tack ext upgrade` 的逐包更新摘要（旧 → 新版本、unchanged/skipped/warned）与离线模式文案。 | S |
+| 暂缓——图片 | `39bfcfca1` + `f7470d066` + `c863bdf19` + `a512c3fe2` | `pi-image`/`pi-decision` provider API、图片生成选项、image output token 计量。上游唯一消费方是 Code Mode；没有它需要以普通图片生成工具作为独立产品决策，因此不进入待办。 | L |
+
+### 已核对，无需改动
+
+- `12273` Codex system prompt 位置：`openai_responses.rs` 已把它作为首条
+  `developer`/`system` 消息发送。
+- `12350` / `12062` 超长行后接空行的 bash 输出：已在 2026-11-22 批次随 `9e9609216`
+  落地（含 60 KB/219 KB 与 LF/CRLF 覆盖）。
+- `#12608`/`#12609` HTML 导出的 `$` 展开：Rust 的 `str::replace` 没有替换模式展开，
+  结构上免疫。
+- `#12154` compaction 后 12 万条 entry：Tack 迭代构建 session path。
+- `#12311` 模型合并平方复杂度：Tack 每次刷新只构建一次目录。
+- `#12190`、`#12491` 一类 flake：TypeScript 测试 harness 问题。
+- `#12295` `ctx.ui.pasteToEditor` 重绘：Tack 的扩展 UI 由 host 渲染；只有插件 ABI
+  引入组件树时才需要回头看。
+- `#12103` Google 自定义 fetch 与自动 continuation：Tack 自带 HTTP client，不引入
+  `@google/genai`。
+- `1.5.0` pi-schema 的 `BigInt`/`Undefined` 转换：只涉及 TypeScript schema 层。
+- `484da3a86` 移除遥测：Tack 从未有安装上报（`docs/telemetry.md` 记录的是自选的
+  trace 文件）。
+- `p2`/`p3`/`chord`/`durable` 的 627 个非 merge commit：实验路径；下方「只借鉴」
+  清单不变。
+
+### 第十批对齐落地（未发布）
+
+以下条目已从上面的候选表落地，并有回归测试。
+
+| 上游 commit / 来源 | Tack 落地 |
+| --- | --- |
+| `fb0fe8235`（v1.7.0 数据）+ `#11773` + `9627ebab8` | 内置目录按 `@earendil-works/pi-ai` 1.7.0 npm 数据重建：41 个 provider、1662 个模型（原 1179），新增 `meta` provider，跳过 `openai-decisions` / `pi-image` / `typesafe-system-one` / `openrouter-images` API 组。`default_model_for` 改为遵循上游 `defaultModelPerProvider` 表。上游生成数据里 13 个缺 `supportsStrictMode` 的 `openai-completions` 模型补写显式 `false`，保持 tack「每个 completions 模型都显式」的不变量。 |
+| `#12286` + `#12332` | Copilot 的 14 个 Responses 模型声明 `supportsStrictMode: true`（线上显式发 `strict`），8 个 Claude 模型声明 `supportsStrictTools: true`，均由刷新后的目录数据带入，并加了目录断言测试。 |
+| `#11861` | `parse_command_args` 移植修复后的 parser：引号只在参数开头生效，`\"`/`\'` 转义当前引号，未闭合引号按字面保留。15 条回归用例。 |
+| `10585` + `12452` + `#8209929fb` | `OutputSnapshot` 增加 `full_output_error`；bash footer 说明完整输出为何未能保存，不再打印空路径；结果 details 与任务快照增加 `fullOutputError`。用「写入不存在目录」做确定性回归测试。 |
+| `12446` | `wl-copy` 现在显式传 `text/plain` MIME 类型。 |
+| `12438` | `request_too_large` 只在完整 ASCII 标识符时匹配（Rust regex 无 lookaround，边界字符会被消费；只用 `is_match`）。上游回归表已移植。 |
+| `12502` + `#12376` | `StreamOptions::on_http_response`；`send_with_retry` 在读取 body 前按每次尝试上报 status + headers；`ExtNotifyProvider` 每次尝试发一次带 `status`/`headers` 的 `after_provider_response`（旧的流末 payload 移除）。含尝试顺序测试与扩展层 payload 测试。 |
+| `#9442` | 两个 OpenAI adapter（含 Azure）支持 `compat.promptCacheKeyMode`（`auto`/`enabled`/`disabled`）。 |
+| `#12321` | Google strict 工具采样：`compat.supportsStrictMode` 覆盖 Gemini 版本探测；Gemini 3+（含带前缀 id）发 strict schema 且 `functionCallingConfig.mode = "VALIDATED"`。 |
+| `12269` + `12361` + `12437` + `a588a7bc4` | Responses/Codex 的 `compat.supportsMidConvoEffort`：等级变化以 `configuration_update` item 传递，回复记录 `providerThinkingLevel`；Codex 固定 transcript 中最早的 effort，公开 API 固定 `medium`。两种基线都有测试。 |
+| `ede8bdca0` + `#12418` | Copilot `reasoning_opaque` 在 completions 流中捕获，并与 `reasoning_text` 一起回放；两者同时到达时 `reasoning_details` 优先。SSE fixture 测试覆盖存储、回放与优先级。 |
+| `356d346e4` | `mcp.json` 支持 `protocol`：`auto` 保持 `initialize`，仅在遇到不支持的版本/方法缺失时用 `server/discover` 重试；`2026-07-28` 只用无状态修订版；旧式 SSE 保持 `initialize`。rmcp 3.9 已提供生命周期（`ClientLifecycleMode`），本次是接线 + 配置；重试分类与协议解析有单元测试。 |
+| `#12206` + `#12434` | 重试表补充 Cloudflare 525 与 "request rate increased too quickly"。 |
+
+**本批未覆盖：** Anthropic 侧的中途特性（`supportsMidConvoEffort` 的逐消息
+`output_config`、会话中途 system 消息、`tool_addition`/`tool_removal` block 及其
+beta）。Copilot Claude 模型已带这些目录标记，但在该项目落地前 tack 会忽略它们，
+因此切换等级或工具时仍会丢缓存。另外仍开放：prompt cache warming /
+`promptCache` 生命周期、`pi-image` / `pi-decision`，以及把数字 request id 以字符串
+回显的 MCP server 的端到端验证（rmcp 自行匹配）。
+
+### 合并待办
+
+两次预审仍未完成的全部条目，不含 Code Mode。成本沿用 S/M/L/XL，顺序即建议交付
+顺序。
+
+1. **小修复批次——已落地**，剩余：MCP 字符串 request id 验证、Kitty id 与
+   regular 模式、follow-up autocomplete 与快捷键提示、WSL/Ctrl+Break/Git Bash 三项。
+2. **Provider 缓存批次——Responses/Codex 已落地**（`configuration_update`、effort
+   固定、Copilot strict 语义与 `reasoning_opaque`）；仍开放：Copilot Claude 保留缓存
+   （依赖 Anthropic 中途特性项目）、逐 notice 设置与 reasoning-drop 诊断。
+3. **目录与协议迁移——已落地**（v1.7.0 数据 + `meta` provider + provider 默认值）。
+4. **MCP `2026-07-28` 无状态修订版——已落地**（`protocol` 配置；仅在修订版被拒时
+   自动重试）。
+5. **Prompt cache warming（L）**，随后 **Anthropic message threads（L）**。
+6. **终端集成（各 M）。** Program Resume（OSC 7577）与 Program Status（OSC 7501，
+   含扩展 `blockedKind`）。
+7. **Context-edit 后续（L）。** 自动恢复省略与可操作的 turn/agent-settle 边界草稿，
+   第七、九批仍未完成。
+8. **Deferred MCP 与 `tool_search` 细化（M）。** 完整名称/精确排名、Unicode 规范化、
+   局部 `$ref` 后属性可搜索。
+9. **打磨（S–M）。** 目录消失时 fork、shell `auth login/logout`、更新摘要、
+   Mermaid 升级。
+10. **只借鉴设计（L，取决于产品优先级）。** p2 command menu/projects/artifacts、
+    chord 可恢复 watch、durable parked wait。
+
+### 追踪卫生
+
+- `对齐到的 commit` 仍停在 `10d1ad621`，尽管此后已有九个批次落地。待上述第 1–3 项
+  落地或明确放弃后，应推进到本次审阅目标；否则每周 delta 报告会反复列出同一批
+  约 2,500 个 commit。
+- 基线表新增了 `已审阅到的 commit`；把 `scripts/upstream-delta.sh` 改为读该字段
+  （目前只 grep `Aligned-to commit`），后续报告即可只覆盖尚未审阅的尾部。
+- MCP `2026-07-28` 是当前最便宜的协议对齐收益：rmcp 已实现该修订版，缺的只是
+  client 接线与配置。
 
 ## 2026-11-22 上游增量预审（10d1ad621 → 9c4652688）
 
@@ -82,7 +247,6 @@ scripts/upstream-delta.sh`，失败于 `无法解析基线 commit（得到 ''）
 | 优先级 | 上游 commit / 来源 | 候选与建议形态 | 成本 |
 | --- | --- | --- | --- |
 | 高——存储兼容 | `466db0fec` | **`ContextEditEntry` 与安全 context 边界。** 先实现读取/projection，再考虑写入：按分支隐藏/替换模型上下文而不改 raw history，并统一作用于 compaction、branch summary、失败恢复和 fork。拆分普通 `context` 与显式全量 `context_with_system`；Tack 当前 transform hook 暴露完整消息，且没有 context-edit projection。 | L |
-| 高——新 agent 能力 | `8562bcf66`；`packages/codemode/README.md` | **非持久 Code Mode MVP。** 模型用 JavaScript 循环、分支、并发组合工具，中间结果留在脚本内，只有最终输出进入模型上下文。首版 opt-in，QuickJS/WASM，无 fs/net/env/timers，严格限制时间/内存/输出/并发/嵌套深度；嵌套调用统一走保留参数校验、hooks、权限、输出上限的 executor。复用 WASM 资源限制经验，不复用长期插件 ABI。确定性 journal replay 与 durable 恢复后置。 | XL |
 | 高——延迟与工具控制 | `e029c3ed0` + `30a1d1849` + `ddaa0a034` + `04b97ef00` | **deferred MCP 连接与分层工具选择。** 首个 prompt 只等待 direct server；搜索/调用时再等待所需 deferred server，重连后恢复工具。增加 `+name`/`-name`、`*` 模式和禁用 MCP 的上游 CLI 开关；普通 `--tools` 不得意外清空 MCP 工具。 | L |
 | 高——项目 MCP 配置 | `1387af7b4` + `91f9f3b5d` | 项目 MCP 条目可只覆盖全局 server 的 `enabled`/`exposure`/`toolExposure`；MCP server 可通过 `auth.provider` 复用 provider 登录。 | M |
 | 中——缓存与成本 | `60ac3bcc3` + `fcc33744b` + `b271b0a52` + `caa6967b6` | GPT thinking level 切换及动态工具增删时保留 prompt cache。按协议使用 `configuration_update`、Anthropic inline additions、Responses 消息锚定 additional tools；历史编辑和工具重定义需要显式回退行为。 | L |
@@ -128,7 +292,9 @@ scripts/upstream-delta.sh`，失败于 `无法解析基线 commit（得到 ''）
 - **p3**：目前仍是 headless 骨架，不是完整继任产品。Tack 已有更丰富的 process/WASM
   插件载体；新 host capability 应增量 dogfood，不把核心重写为插件。
 - **Chord / Durable**：不整体迁移。分别借鉴可恢复 watch 与显式 parked wait。
-  Durable Code Mode replay 是更后期的独立项目。
+- **Code Mode**：不开发（2026-11-28 负责人决策）。不要复活未合入的 `6c330d3` 实验、
+  「durable Code Mode replay」，或在上游只有 `models.classify()`/`models.generateImages()`
+  消费方的情况下移植这两个 API。
 - **Radius/cloud backup、通用 rooms/CRDT 协作、remote execution environment**：当前不作
   对齐承诺；现有 `tack serve` 仍是 remote-session 路径。
 - **pi-schema**：主要解决 TypeScript/CSP/TypeBox 问题，不是 Tack 的独立产品功能。
@@ -146,8 +312,9 @@ scripts/upstream-delta.sh`，失败于 `无法解析基线 commit（得到 ''）
    handler 发出的事件。
 4. **Thread/缓存保持**：compaction、context edit、system/tool 变化、summary、cache warming
    需要完整请求或 disable-continuation 回退，以及 session resource cleanup。
-5. **Code Mode**：嵌套调用必须与顶层调用共享安全/权限路径。版本化 schema 设计前，
-   程序用 structured result 不进入持久 wire；限制 fan-out、嵌套调用、输出和资源用量。
+5. **Code Mode（2026-11-28 撤销）**：若重启该决策，嵌套调用必须与顶层调用共享
+   安全/权限路径，程序用 structured result 在版本化 schema 之前不进入持久 wire。
+   当前无计划，仅保留此说明以备反转决策。
 6. **Project/artifact**：使用 additive 协议元数据与 sidecar store。UI 分组、已读状态、
    artifact 版本不得改变 session v4。
 
@@ -158,9 +325,12 @@ scripts/upstream-delta.sh`，失败于 `无法解析基线 commit（得到 ''）
 3. 加固 OAuth/MCP 生命周期与关闭清理。
 4. 将共享增量 JSON 解析器作为独立性能项目交付。
 5. 增加 ContextEdit 读兼容、deferred MCP 启动、provider/catalog 迁移及互操作测试。
-6. 在 feature gate 后实现非持久 Code Mode MVP。
+6. 落地 2026-11-28 批次（小修复、provider 缓存、目录、MCP `2026-07-28`），随后做
+   prompt cache warming 与 Anthropic message threads。
 7. 若浏览器 workbench 是产品重点，依次增加 command menu/project sidebar、可恢复 watch、
    静态版本化 artifacts。
+
+Code Mode 原为本列表第 6 项，已由 2026-11-28 的范围决策撤销；合并待办见该节。
 
 ### 首批小修落地（未发布）
 

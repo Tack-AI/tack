@@ -12,8 +12,10 @@ upstream sync.
 | --- | --- |
 | Upstream repo | `/data/github/pi` (origin: earendil-works/pi) |
 | Aligned-to commit | `10d1ad621f9dc4b6c441221f14057a770d1d0fa2` (2026-09-21, `feat: add transactional replicated state`) |
+| Reviewed-through commit | `356d346e48a8c88f59e92981b20ffe30245cc39f` (2026-11-28, `feat(mcp,coding-agent): support the stateless MCP protocol 2026-07-28`) |
 | Alignment date | 2026-09-21 |
-| Tack version | after v1.0.9 (unreleased) |
+| Tack version | v1.0.22+ (unreleased) |
+| Scope decision | Code Mode is **not** developed (2026-11-28); see the 2026-11-28 triage |
 
 ## Sync process
 
@@ -38,6 +40,181 @@ upstream sync.
    (`npm pack @earendil-works/pi-ai@latest`; data in
    `dist/providers/data/*.json`). Note that routing rules merged after a
    release must be overlaid manually (see the Copilot entry from 2026-09-08).
+
+## 2026-11-28 upstream delta triage (9c4652688 → 356d346e4)
+
+This is a **second targeted triage, not a completed alignment batch**. It covers
+the `v1.6.1`/`v1.7.0` and unreleased changelogs of every mainline package plus
+targeted code checks in this tree; it did not review all 861 commits. The
+aligned-to baseline therefore stays at `10d1ad621`, and the outstanding work is
+consolidated in "Consolidated backlog" below.
+
+| Item | Value |
+| --- | --- |
+| Review target | `356d346e48a8c88f59e92981b20ffe30245cc39f` (2026-11-28, `feat(mcp,coding-agent): support the stateless MCP protocol 2026-07-28`) |
+| Delta since `9c4652688` | 861 commits, 738 non-merge: `p3` 360, `chord` 239, `coding-agent` 48, `ai` 47, `p2` 27, `tui` 10, `env` 5, `mcp` 3, `durable` 1 |
+| Tack reviewed at | v1.0.22+ (`6da9f01`) |
+| Verification level | Changelog/source comparison and targeted code reads; no live-provider or real-terminal runs |
+
+The delta is dominated by the experimental `p3`/`chord` work (599 of 738
+non-merge commits). The stable mainline moved about 113 scoped commits, mostly
+provider-compatibility and cache work; no new architectural surface was added
+outside MCP.
+
+### Scope decision: Code Mode is not developed
+
+Tack will not build Code Mode. This withdraws the 2026-11-22 candidate
+"Non-persistent Code Mode MVP", delivery-order item 6 of that batch, and its
+compatibility constraint 5. A local experiment
+(`6c330d3 feat(tools): add opt-in codemode programmatic tool composition`) is
+unmerged and stays out.
+
+Consequences to keep consistent:
+
+- MCP `exposure: "codemode"` / `"codemode-deferred"` stay mapped to `"deferred"`;
+  `docs/configuration.md` already states this.
+- `pi-image` / `pi-decision` are reachable only through Code Mode upstream.
+  Without Code Mode they need a plain tool surface before they are worth a port,
+  so they are not part of this backlog.
+- Upstream "durable Code Mode replay" stays out of future plans as well.
+
+### Provider and tool correctness candidates (small, batch together)
+
+| Upstream commit | Candidate | Tack finding | Cost |
+| --- | --- | --- | --- |
+| `c717e647d` | MCP: match responses that echo numeric request ids as strings | rmcp 3.9 performs its own request-id matching; verify with a fixture instead of reimplementing. | S |
+| `12286` | Copilot Responses strict semantics: send `strict: false` for tools without JSON-schema constrained sampling, `strict: true` for the ones with it | `openai_responses.rs:434` omits `strict` entirely when strict mode is unsupported, and Copilot reads an omitted field as strict — the upstream bug. Verify per flavor and emit the explicit boolean. | S |
+| `12269` + `12361` + `12437` | Codex/OpenAI thinking continuity: send level changes as `configuration_update` items, start at the selected level, pin effort to the initial selection | `openai_responses.rs` sets a top-level `reasoning.effort` on every request and has no `configuration_update` item, so every level change invalidates the cached prefix. | M |
+| `ede8bdca0` + `12418` | Copilot `reasoning_opaque` replay in `openai-completions`, and reasoning state across turns | Tack replays `reasoning_details`/`reasoning_content`; verify the Copilot opaque field survives instead of silently dropping thinking state. | S–M |
+| `12227` + `12206` + `12240` + `12407` + `12434` + `12455` | Retry additions: in-stream Anthropic `api_error`, `finish_reason: "error"`, OpenRouter empty stops with a failing `native_finish_reason`, gateway partial-response wording, Cloudflare 525, "request rate increased too quickly" | Tack's batch-three classifier already covers the earlier patterns; these are additive entries in the same tables. | S |
+| `12438` | Overflow detection must not match inside longer identifiers (`plugin_request_too_large`) | Tack's `overflow.rs` matches substrings today; anchor the new and existing markers on token boundaries. | S |
+| `12502` | Report HTTP error responses to `after_provider_response`, once per retried attempt | `provider_events.rs` wraps the stream and fires once, after the adapter's own retry loop, with `stopReason`/`errorMessage` but no HTTP status or headers. Extensions cannot see `retry-after` and never see the failed attempts. | S |
+| `12523` + `12164` | Report invalid `models.json` and unresolvable `!command` stored credentials in every mode | Tack deliberately tolerates malformed settings (batch-seven difference). Add per-field diagnostics to print/RPC/ACP without turning tolerance into a hard failure. | S–M |
+| `10585` + `12452` + `8209929fb` | Never lose truncated output when the full-output temp file cannot be written; report the reason | `accumulator.rs` sets `full_output_path` only on a successful persist, and `bash.rs` then prints `Full output: ` with an empty path. Keep the text and add a reason field. | S |
+| `11861` | Prompt-template argument quoting: apostrophes inside words, unmatched quotes, escaped quotes | `parse_command_args()` opens a quote on any `'`/`"`, so `doesn't` swallows the rest of the line and `\"` cannot be escaped. Direct port of the fixed parser. | S |
+| `12446` | `wl-copy` needs an explicit `text/plain` MIME type | `clipboard.rs` runs `wl-copy` with no arguments; managers such as Klipper drop MIME-sniffed guesses such as `application/x-ruby`. | S |
+| `#9442` (`1.5.1`) | `compat.promptCacheKeyMode` (`auto`/`enabled`/`disabled`) | Tack always sends `prompt_cache_key` when a session id exists; endpoints that reject the field have no switch. | S |
+| `#12321` (unreleased) | `compat.supportsStrictMode` for the Google APIs; prefixed Gemini 3+ ids get strict tools, tool-call ids, and images in function responses | The prefix half is already covered (`gemini_major_version()` matches `vendor-gemini-4-argon` unanchored). What is missing is the `compat.supportsStrictMode` override for Gemini 3+ models served under ids without the version. | S |
+| `#10741` (already landed) | `system` role for non-OpenAI OpenAI-compatible hosts | Landed in the second 2026-11-22 batch; upstream re-confirmed it in 1.6.0. No action. | — |
+
+### TUI, platform, and small fixes worth batching
+
+| Upstream commit | Candidate | Tack finding |
+| --- | --- | --- |
+| `12548` + `12597` + `ed0f27d62` | Kitty images: signed 32-bit ids (Konsole), append without a full redraw in regular mode, keep images after a full redraw | `tack-tui/src/image.rs` allocates ids and the main screen clears on append; verify the id range and the regular-mode clear path. |
+| `12279` | `/tree` navigation must not re-add branch prompts to Up-arrow history | Tack's tree commands do not appear to touch prompt history; verify rather than port. |
+| `27157503e` + `12518` + `b882d08f3` | Follow-up submit applies the open autocomplete; key hints name the configured keys | Tack has rebindable keys; verify the follow-up submit path and the `!` cancel hint. |
+| `12634` + `12553` + `12408` | WSL detection via `/proc/version`, Windows Ctrl+Break shutdown, Git Bash discovered through `git var GIT_SHELL_PATH` | Batch four covers SIGHUP/SIGTERM/`CTRL_CLOSE_EVENT` but not Ctrl+Break; Windows Git Bash discovery is PATH-order based. |
+| `#11738` (`1.5.1`) | Resize images in steering/follow-up messages like idle prompts | Check that `tack-ai/src/images.rs` runs on the steering path too. |
+| `#12324` | Mermaid diagrams wider than the terminal explain how many columns they need | Tack already renders Mermaid; this is a one-line notice, land it with the Mermaid upgrade below. |
+
+### Capability and architecture candidates
+
+| Priority | Upstream commit / source | Candidate and recommended shape | Cost |
+| --- | --- | --- | --- |
+| High — protocol parity | `356d346e4` | **MCP `2026-07-28` stateless revision.** Try `initialize` first so earlier servers see no change; switch to `server/discover` only for servers that reject `initialize`; add `protocol: "auto"` / `"2026-07-28"` to `mcp.json`; support multi round-trip requests and the `Mcp-Method`/`Mcp-Name`/`Mcp-Param-*` headers. rmcp 3.9 already exposes `ProtocolVersion::V_2026_07_28` (`has_initialize() == false`) and keeps `LATEST_WITH_INITIALIZE = 2025-11-25`, so this is client wiring plus config, not a new protocol implementation. | M |
+| High — cost | `c596d09d9` + `3390bd936` + the `1.6.x` idle policy | **Prompt cache warming.** `cacheWarming: "idle"` default (also warm between runs for up to 30 minutes when a refresh is expected to pay for itself), `"streaming"` opt-in for the old behavior, one cumulative `Cache warmed: $…` line, and `disableContinuation` so warming never touches a message thread. Tack has none; the policy (per provider/model eligibility, cost estimate, budget) is the real work. | L |
+| High — latency | `a758f3ae4` + `11545` | **Anthropic message threads.** Send only new messages when valid, fall back to the full request after earlier context/tool changes, clean up per-session resources, and keep warming/summaries off the thread. Tack has no Anthropic-side continuation state. | L |
+| Medium — cache | `12316` | **Keep the Copilot prompt cache across thinking-level and tool changes.** Supported Claude 5.x models keep the cache on tool changes, GPT-6 models on effort changes, and Copilot Claude gains cache warming. Extends batch seven's affinity work; needs the provider's `configuration_update` and inline-tool paths. | M |
+| Medium — terminal integration | `cf419553d` + `145785f0d` + `dd71a6fc7` | **Program Resume Protocol (OSC 7577).** Report `tack --session <id>` to terminals that set `OSC7577_TOKEN`, repeat `--agent-dir` and the restriction flags as typed, and strip the token from every child environment. Tack already has `--agent-dir`; the missing parts are the protocol reporter and the flag replay. | M |
+| Medium — terminal integration | `12439` + `12487` + `12490` + `#11816` | **Program status (OSC 7501).** Startup dialogs (project trust, first-time setup, missing session folder) report blocked status with `kind=permission`; extension dialogs take a `blockedKind`; closing one overlay keeps other questions blocked. Tack emits no OSC 7501. | M |
+| Medium — notices | the `1.6.1` notices split + reasoning-drop diagnostics | **One setting per transcript notice** (`notices.cacheMisses`, `.cacheWarming`, `.compactionCosts`, `.reasoningDrops`) with `showCacheMissNotices` migrated to all four, plus OpenAI reasoning-drop diagnostics with reasons (`prefix_mismatch`, `organization_mismatch`) shown only when more items are dropped than in the previous response. Tack has only `showCacheMissNotices`. | M |
+| Medium — models | `fb0fe8235` (v1.7.0 data) + `#11773` + `9627ebab8` | **Catalog refresh plus the host migrations the data needs.** GPT-6.2 Astra/Sol and their defaults, Claude Opus 5.5/Fable 5.2, Gemini 4 thinking maps, GLM 5.3, MiniMax-M3, Kimi K2.7/K3.1, `deepseek-v4.1`, retired models (gpt-5-chat-latest, Groq llama, devstral/pixtral, Together), Qwen Token Plan per-plan keys and new gateways, Ant Ling from models.dev with `thinkingFormat: "ant-ling"` as a deprecated alias, Google `supportsStrictMode`, `promptCacheKeyMode`, image-input metadata. | M–L |
+| Medium — sessions | `#11975` (`1.5.2`) | **Fork a session whose folder is gone** (`Continue`/`Fork`/`Cancel`) and stop `/import` leaving duplicate copies. Verify Tack's current missing-cwd prompt before porting. | M |
+| Medium — credentials/CLI | `1.5.1` | **Shell credential commands**: `tack auth login <provider>` / `auth logout <provider>` with API-key and no-browser options, without starting a session; Radius login also configures its MCP server. | S–M |
+| Later — TUI | `#8158` + `#12324` | **Mermaid upgrade**: pie charts, author styles, clickable labels, diagrams in branch/compaction summaries, width notice. Tack already renders Mermaid in `tack-tui`. | M |
+| Later — packaging | `#11707` + `#11711` | Per-package update summaries for `tack ext upgrade` (old → new version, unchanged/skipped/warned) and the offline-mode message. | S |
+| Deferred — images | `39bfcfca1` + `f7470d066` + `c863bdf19` + `a512c3fe2` | `pi-image`/`pi-decision` provider APIs, image-generation options, image output-token accounting. Upstream's only consumer is Code Mode; without it this needs a plain image-generation tool as its own product decision, so it is not in the backlog. | L |
+
+### Reviewed, no changes needed
+
+- `12273` Codex system-prompt placement: `openai_responses.rs` already sends it as the
+  first `developer`/`system` message.
+- `12350` / `12062` bash output when an oversized line precedes a blank line: landed
+  with `9e9609216` in the 2026-11-22 batch (60 KB/219 KB plus LF/CRLF coverage).
+- `#12608`/`#12609` HTML export `$` expansion: Rust `str::replace` has no
+  replacement-pattern expansion; structurally immune.
+- `#12154` 120k entries after compaction: Tack builds the session path iteratively.
+- `#12311` quadratic model merge: Tack builds the catalog once per refresh.
+- `#12190`, `#12491` and similar flakes: TypeScript test-harness issues.
+- `#12295` `ctx.ui.pasteToEditor` repaint: Tack's extension UI is host-rendered;
+  revisit only if the plugin ABI grows a component tree.
+- `#12103` Google custom fetch and auto-continuation: Tack owns its HTTP client and
+  does not import `@google/genai`.
+- `1.5.0` pi-schema `BigInt`/`Undefined` coercion: TypeScript schema layer only.
+- `484da3a86` telemetry removal: Tack never had install reporting (`docs/telemetry.md`
+  documents its own opt-in trace file).
+- `p2`/`p3`/`chord`/`durable` commits (627 of 738 non-merge): experimental paths; the
+  borrow-only list further down is unchanged.
+
+### Tenth alignment landing (unreleased)
+
+Implemented from the two candidate tables above, with regression tests.
+
+| Upstream commit / source | Tack landing |
+| --- | --- |
+| `fb0fe8235` (v1.7.0 data) + `#11773` + `9627ebab8` | Embedded catalog regenerated from the `@earendil-works/pi-ai` 1.7.0 npm data: 1662 models across 41 providers (was 1179), `meta` provider added, and the `openai-decisions` / `pi-image` / `typesafe-system-one` / `openrouter-images` API groups skipped. `default_model_for` follows upstream's `defaultModelPerProvider` table. The 13 `openai-completions` models upstream leaves without `supportsStrictMode` get an explicit `false`, keeping tack's "every completions model is explicit" invariant. |
+| `#12286` + `#12332` | Copilot's 14 Responses models now declare `supportsStrictMode: true` (explicit `strict` on the wire) and its 8 Claude models `supportsStrictTools: true`, both carried by the refreshed catalog data. Catalog assertion test added. |
+| `#11861` | `parse_command_args` ported to the fixed parser: quotes only open an argument, `\"`/`\'` escape the matching quote, unclosed quotes stay literal. 15 regression cases. |
+| `10585` + `12452` + `#8209929fb` | `OutputSnapshot` gains `full_output_error`; the bash footer says why the full output could not be saved instead of printing an empty path; `fullOutputError` in the result details and task snapshots. Deterministic regression test (persist into a missing directory). |
+| `12446` | `wl-copy` now passes an explicit `text/plain` MIME type. |
+| `12438` | `request_too_large` matches only as a complete ASCII identifier (Rust's regex has no lookaround, so the boundaries consume a character; only `is_match` is used). Upstream's regression table ported. |
+| `12502` + `#12376` | `StreamOptions::on_http_response`; `send_with_retry` reports every attempt (status + headers) before the body is read; `ExtNotifyProvider` emits `after_provider_response` once per attempt with `status`/`headers` (the old end-of-stream payload is gone). Attempt-order server test plus an ext-level payload test. |
+| `#9442` | `compat.promptCacheKeyMode` (`auto`/`enabled`/`disabled`) in both OpenAI adapters, including Azure. |
+| `#12321` | Google strict tool sampling: `compat.supportsStrictMode` overrides the Gemini-version detection, Gemini 3+ (prefixed ids included) gets strict schemas and `functionCallingConfig.mode = "VALIDATED"`. |
+| `12269` + `12361` + `12437` + `a588a7bc4` | `compat.supportsMidConvoEffort` for Responses/Codex: level changes travel as `configuration_update` items, the reply records `providerThinkingLevel`, Codex pins the transcript's first effort and the public APIs keep `medium`. Tests cover both baselines. |
+| `ede8bdca0` + `#12418` | Copilot `reasoning_opaque` is captured in the completions stream and replayed next to `reasoning_text`; `reasoning_details` win when both arrive. SSE fixture tests cover storage, replay and precedence. |
+| `356d346e4` | MCP `protocol` in `mcp.json`: `auto` keeps `initialize` and retries `server/discover` only for an unsupported-version/method-not-found rejection; `2026-07-28` is stateless-only; legacy SSE stays on `initialize`. rmcp 3.9 supplies the lifecycle (`ClientLifecycleMode`), so this is wiring plus config; the retry classification and protocol parsing are unit-tested. |
+| `#12206` + `#12434` | Retry table: Cloudflare 525 and "request rate increased too quickly". |
+
+**Not covered by this landing:** the Anthropic-side mid-conversation features
+(`supportsMidConvoEffort` per-message `output_config`, mid-conversation system
+messages, `tool_addition`/`tool_removal` blocks and their betas). Copilot
+Claude models carry those catalog flags, but tack ignores them until that
+project lands, so their cache is still dropped on a level or tool change.
+Also open: prompt cache warming / `promptCache` lifetimes, `pi-image` /
+`pi-decision`, and an end-to-end check of MCP servers that echo numeric request
+ids as strings (rmcp matches those itself).
+
+### Consolidated backlog
+
+Everything still open from both triages, Code Mode excluded. Sizes use the
+S/M/L/XL scale; the order is the recommended delivery order.
+
+1. **Small correctness batch — landed** except: MCP string request ids
+   verification, Kitty id/regular-mode handling, follow-up autocomplete and key
+   hints, and the WSL/Ctrl+Break/Git Bash trio.
+2. **Provider cache batch — Responses/Codex landed** (`configuration_update`,
+   effort pinning, Copilot strict semantics and `reasoning_opaque`); still open:
+   Copilot Claude cache preservation (needs the Anthropic mid-conversation
+   project), per-notice settings and reasoning-drop diagnostics.
+3. **Catalog and protocol migrations — landed** (v1.7.0 data plus the
+   `meta` provider and provider defaults).
+4. **MCP `2026-07-28` stateless revision — landed** (`protocol` config; auto
+   retry only on a revision rejection).
+5. **Prompt cache warming (L)**, then **Anthropic message threads (L)**.
+6. **Terminal integration (M each).** Program Resume (OSC 7577) and Program
+   Status (OSC 7501) with extension `blockedKind`.
+7. **Context-edit follow-ups (L).** Automatic recovery omissions and actionable
+   turn/agent-settle boundary drafts, still open from batches seven and nine.
+8. **Deferred MCP and `tool_search` refinements (M).** Exact/full-name ranking,
+   Unicode normalization, searchable properties behind local `$ref`s.
+9. **Polish (S–M).** Fork when the folder is gone, shell `auth login`/`logout`,
+   update summaries, Mermaid upgrade.
+10. **Borrow-design only (L, product-dependent).** p2 command menu/projects/
+    artifacts, chord resumable watch, durable parked waits.
+
+### Tracking hygiene
+
+- `Aligned-to commit` still reads `10d1ad621` although nine landed batches have
+  shipped since. It should advance to this review target once backlog items 1–3
+  are landed or explicitly dropped; otherwise the weekly delta report keeps
+  re-listing the same 2,500 commits.
+- The baseline table now also records `Reviewed-through commit`; pointing
+  `scripts/upstream-delta.sh` at that field (it currently greps only
+  `Aligned-to commit`) would keep future reports scoped to the unreviewed tail.
+- The MCP `2026-07-28` row is the cheapest protocol-parity win available: rmcp
+  already implements the revision, so only client wiring and config are missing.
 
 ## 2026-11-22 upstream delta triage (10d1ad621 → 9c4652688)
 
@@ -97,7 +274,6 @@ current implementations, where landed, are recorded in the landing tables below.
 | Priority | Upstream commit / source | Candidate and recommended shape | Cost |
 | --- | --- | --- | --- |
 | High — storage compatibility | `466db0fec` | **`ContextEditEntry` plus safe context boundaries.** Implement read/projection semantics before writing: branch-relative hide/replace of model context without changing raw history, shared by compaction, branch summaries, failure recovery, and forks. Split ordinary `context` from explicit full-system `context_with_system`; Tack currently exposes full messages through its transform hook and has no context-edit projection. | L |
-| High — new agent capability | `8562bcf66`; `packages/codemode/README.md` | **Non-persistent Code Mode MVP.** Model-written JavaScript composes tools with loops, branching, and concurrency; intermediate results stay in the script and only the final output enters model context. Start opt-in with QuickJS/WASM, no fs/net/env/timers, strict time/memory/output/concurrency/depth limits, and one nested executor that preserves validation, hooks, permissions, and output caps. Reuse WASM resource-limit experience, not the long-lived plugin ABI. Defer deterministic journal replay and durable recovery. | XL |
 | High — latency and tool control | `e029c3ed0` + `30a1d1849` + `ddaa0a034` + `04b97ef00` | **Deferred MCP connection and layered tool selection.** Wait only for direct servers before the first prompt; wait for deferred servers when searched/called and restore their tools after reconnect. Add `+name`/`-name`, `*` patterns, and an upstream CLI switch for disabling MCP; ordinary `--tools` must not accidentally clear MCP tools. | L |
 | High — project MCP configuration | `1387af7b4` + `91f9f3b5d` | Let project MCP entries override only `enabled`/`exposure`/`toolExposure` of a global server, and let MCP servers reuse a provider login through `auth.provider`. | M |
 | Medium — cache and cost | `60ac3bcc3` + `fcc33744b` + `b271b0a52` + `caa6967b6` | Preserve prompt caches across GPT thinking-level changes and dynamic tool additions/removals. Use `configuration_update`, Anthropic inline additions, and Responses message-anchored additional tools as appropriate; history edits and tool redefinitions need explicit fallback behavior. | L |
@@ -147,7 +323,11 @@ current implementations, where landed, are recorded in the landing tables below.
   already has richer process/WASM plugin carriers; dogfood new host capabilities
   incrementally instead of rewriting the core as plugins.
 - **Chord / Durable:** no wholesale migration. Borrow resumable watches and explicit
-  parked waits respectively. Durable Code Mode replay is a later, separate project.
+  parked waits respectively.
+- **Code Mode:** not developed (owner decision, 2026-11-28). Do not revive the
+  unmerged `6c330d3` experiment, "durable Code Mode replay", or upstream's
+  `models.classify()`/`models.generateImages()` surface without a non-scripting
+  consumer.
 - **Radius/cloud backup, generic rooms/CRDT collaboration, and remote execution
   environments:** no current alignment commitment. Existing `tack serve` remains the
   remote-session path.
@@ -169,9 +349,10 @@ current implementations, where landed, are recorded in the landing tables below.
 4. **Threads/cache preservation:** compaction, context edits, system/tool changes,
    summaries, and cache warming need full-request or non-continuation fallbacks plus
    session-resource cleanup.
-5. **Code Mode:** nested calls must share the top-level security/permission path.
-   Keep program-only structured results off the persisted wire until a versioned
-   schema is designed; cap fan-out, nested calls, output, and resource use.
+5. **Code Mode (withdrawn 2026-11-28):** nested calls would have to share the
+   top-level security/permission path, and program-only structured results would
+   stay off the persisted wire until a versioned schema existed. No work is
+   planned; keep this note only in case the decision is revisited.
 6. **Projects/artifacts:** use additive protocol metadata and sidecar stores. Do not
    change session v4 for UI-owned grouping, read state, or artifact versions.
 
@@ -184,9 +365,13 @@ current implementations, where landed, are recorded in the landing tables below.
 4. Deliver the shared incremental JSON parser as its own performance project.
 5. Add ContextEdit read compatibility, deferred MCP startup, and provider/catalog
    migrations with interoperability tests.
-6. Build the non-persistent Code Mode MVP behind a feature gate.
+6. Land the 2026-11-28 batch (small correctness, provider cache, catalog, MCP
+   `2026-07-28`), then prompt cache warming and Anthropic message threads.
 7. If the browser workbench is a product priority, add command menu/project sidebar,
    resumable watch, and static versioned artifacts in that order.
+
+Code Mode was item 6 of this list and is withdrawn by the 2026-11-28 scope
+decision; the consolidated backlog lives in that section.
 
 ### First small-fix landing (Unreleased)
 
