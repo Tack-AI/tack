@@ -2,8 +2,9 @@
 //! and `google-shared.ts`, over raw HTTP (`streamGenerateContent?alt=sse`)
 //! instead of the SDK.
 //!
-//! MVP cuts vs TS: no tool-search/validated modes (strict tool sampling is
-//! reported but not enforced differently), no Vertex variant.
+//! MVP cut vs TS: no tool-search modes. Strict tool sampling follows upstream
+//! `supportsGoogleStrictToolSampling` (compat override, else Gemini 3+ by ID),
+//! including the `VALIDATED` function-calling mode.
 
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -63,6 +64,31 @@ fn gemini_major_version(model_id: &str) -> Option<u32> {
         }
     }
     None
+}
+
+/// Compatibility overrides for the Google APIs (`GoogleCompat` in TS).
+/// Unknown fields are ignored.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct GoogleCompat {
+    /// Overrides the Gemini-version detection for strict tool sampling
+    /// (upstream #12321): Gemini 3+ models served under IDs without a version
+    /// need this to get strict tools, tool-call ids, and images inside
+    /// function responses.
+    supports_strict_mode: Option<bool>,
+}
+
+/// Upstream `supportsGoogleStrictToolSampling`: explicit compat wins, else
+/// Gemini 3+ (by unanchored ID match, so `vendor-gemini-4-argon` counts).
+fn supports_google_strict_tool_sampling(model: &Model) -> bool {
+    let compat: GoogleCompat = model
+        .compat
+        .as_ref()
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    compat
+        .supports_strict_mode
+        .unwrap_or_else(|| gemini_major_version(&model.id).is_some_and(|major| major >= 3))
 }
 
 fn requires_tool_call_id(model_id: &str) -> bool {
@@ -320,14 +346,53 @@ fn sanitize_for_openapi(schema: &Value) -> Value {
     }
 }
 
-fn convert_tools(tools: &[ToolDefinition]) -> Value {
-    json!([{
-        "functionDeclarations": tools.iter().map(|tool| json!({
+fn convert_tools(tools: &[ToolDefinition], supports_strict: bool) -> Result<Value, String> {
+    let mut declarations = Vec::with_capacity(tools.len());
+    for tool in tools {
+        // Gemini enforces required parameters in VALIDATED mode, so a tool
+        // that opted into strict sampling must ship the strict schema
+        // (upstream `getJsonSchemaToolParameters(tool, strict)`).
+        let strict =
+            crate::constrained_sampling::resolve_json_schema_strict(tool, supports_strict)?
+                == Some(true);
+        let parameters = if strict {
+            crate::constrained_sampling::make_strict_json_schema(&tool.parameters)
+                .map_err(|e| format!("Tool \"{}\": {e}", tool.name))?
+        } else {
+            sanitize_for_openapi(&tool.parameters)
+        };
+        declarations.push(json!({
             "name": tool.name,
             "description": tool.description,
-            "parametersJsonSchema": sanitize_for_openapi(&tool.parameters),
-        })).collect::<Vec<_>>()
-    }])
+            "parametersJsonSchema": parameters,
+        }));
+    }
+    Ok(json!([{ "functionDeclarations": declarations }]))
+}
+
+/// Upstream `resolveGoogleFunctionCallingMode`: `VALIDATED` whenever a tool
+/// uses strict constrained sampling, so the model must conform to the schema.
+fn resolve_google_function_calling_mode(
+    tools: &[ToolDefinition],
+    supports_strict: bool,
+    choice: Option<crate::provider::ToolChoice>,
+) -> Result<Option<&'static str>, String> {
+    let mut use_strict = false;
+    for tool in tools {
+        if crate::constrained_sampling::resolve_json_schema_strict(tool, supports_strict)?
+            == Some(true)
+        {
+            use_strict = true;
+            break;
+        }
+    }
+    Ok(match choice {
+        Some(crate::provider::ToolChoice::None) => Some("NONE"),
+        Some(crate::provider::ToolChoice::Auto) => {
+            Some(if use_strict { "VALIDATED" } else { "AUTO" })
+        }
+        None => use_strict.then_some("VALIDATED"),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -508,15 +573,15 @@ pub(crate) fn build_params(
     );
     config["maxOutputTokens"] = json!(max_tokens);
     if !context.tools.is_empty() {
-        config["tools"] = convert_tools(&context.tools);
-        if let Some(choice) = options.tool_choice {
+        let supports_strict = supports_google_strict_tool_sampling(model);
+        config["tools"] = convert_tools(&context.tools, supports_strict)?;
+        if let Some(mode) = resolve_google_function_calling_mode(
+            &context.tools,
+            supports_strict,
+            options.tool_choice,
+        )? {
             config["toolConfig"] = json!({
-                "functionCallingConfig": {
-                    "mode": match choice {
-                        crate::provider::ToolChoice::Auto => "AUTO",
-                        crate::provider::ToolChoice::None => "NONE",
-                    }
-                }
+                "functionCallingConfig": { "mode": mode }
             });
         }
     }
@@ -668,7 +733,14 @@ pub(crate) async fn run_with_url(
         request.body(params.to_string())
     };
 
-    let response = match crate::api::send_with_retry(build_request, &cancel, &params).await {
+    let response = match crate::api::send_with_retry(
+        build_request,
+        &cancel,
+        &params,
+        options.on_http_response.as_ref(),
+    )
+    .await
+    {
         Ok(r) => r,
         Err(e) => {
             let aborted = cancel.is_cancelled() || e.is_aborted();
@@ -997,6 +1069,86 @@ mod tests {
             is_error,
             timestamp: 1,
         })
+    }
+
+    /// Upstream `supportsGoogleStrictToolSampling` (#12321): Gemini 3+ by ID
+    /// sends strict schemas and switches the calling mode to VALIDATED; a
+    /// compat override covers models served under IDs without a version.
+    #[test]
+    fn strict_tools_follow_gemini_version_and_compat_override() {
+        use crate::constrained_sampling::ConstrainedSampling;
+
+        let tool = ToolDefinition {
+            name: "read".to_string(),
+            description: "read a file".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "offset": { "type": "integer" }
+                },
+                "required": ["path"]
+            }),
+            defer_loading: false,
+            constrained_sampling: Some(ConstrainedSampling::JsonSchema {
+                strict: Some("prefer".to_string()),
+            }),
+        };
+        let context = Context {
+            messages: vec![Message::user("Hello")],
+            tools: vec![tool],
+            ..Default::default()
+        };
+
+        // Gemini 3+ (even with a host prefix): strict schema + VALIDATED.
+        let params = build_params(
+            &model("vendor-gemini-4-argon"),
+            &context,
+            &StreamOptions {
+                tool_choice: Some(crate::provider::ToolChoice::Auto),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let schema = &params["tools"][0]["functionDeclarations"][0]["parametersJsonSchema"];
+        assert_eq!(schema["additionalProperties"], json!(false));
+        assert_eq!(schema["required"], json!(["offset", "path"]));
+        assert_eq!(
+            params["toolConfig"]["functionCallingConfig"]["mode"],
+            json!("VALIDATED")
+        );
+
+        // Non-Gemini-3 without override: raw schema, plain AUTO.
+        let params = build_params(
+            &model("gemini-2.5-flash"),
+            &context,
+            &StreamOptions {
+                tool_choice: Some(crate::provider::ToolChoice::Auto),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let schema = &params["tools"][0]["functionDeclarations"][0]["parametersJsonSchema"];
+        assert!(schema.get("additionalProperties").is_none());
+        assert_eq!(
+            params["toolConfig"]["functionCallingConfig"]["mode"],
+            json!("AUTO")
+        );
+
+        // The override turns strict sampling on for an unversioned ID.
+        let mut unversioned = model("my-gemini-pro");
+        unversioned.compat = Some(json!({ "supportsStrictMode": true }));
+        let params = build_params(&unversioned, &context, &StreamOptions::default()).unwrap();
+        assert_eq!(
+            params["toolConfig"]["functionCallingConfig"]["mode"],
+            json!("VALIDATED")
+        );
+
+        // …and off for a Gemini 3+ ID.
+        let mut strict_off = model("gemini-3.8-flash");
+        strict_off.compat = Some(json!({ "supportsStrictMode": false }));
+        let params = build_params(&strict_off, &context, &StreamOptions::default()).unwrap();
+        assert!(params.get("toolConfig").is_none());
     }
 
     /// TS genai SDK `tModel` (Gemini branch): bare ids get `models/`,

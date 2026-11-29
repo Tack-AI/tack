@@ -27,6 +27,31 @@ pub enum ToolChoice {
     None,
 }
 
+/// One HTTP response observed during a provider request (upstream
+/// `ProviderResponse`). Reported once per attempt, errors included, so
+/// callers can read `retry-after` and rate-limit information.
+#[derive(Clone, Debug, Default)]
+pub struct HttpResponseInfo {
+    pub status: u16,
+    /// Response headers. Non-UTF-8 values are reported as empty strings
+    /// rather than dropped, so the header name stays visible.
+    pub headers: BTreeMap<String, String>,
+}
+
+/// `after_provider_response` sink. Called once per HTTP attempt (retries
+/// included), matching upstream `onResponse`.
+pub type HttpResponseObserver = Arc<dyn Fn(HttpResponseInfo) + Send + Sync>;
+
+/// Debug-printable wrapper so `StreamOptions` keeps deriving `Debug`.
+#[derive(Clone)]
+pub struct ResponseObserver(pub HttpResponseObserver);
+
+impl std::fmt::Debug for ResponseObserver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ResponseObserver")
+    }
+}
+
 /// Unified options for streaming requests. Mirrors pi's `SimpleStreamOptions`:
 /// the reasoning fields are provider-neutral and each adapter maps them to its
 /// wire format (like pi's `streamSimple` does).
@@ -48,6 +73,9 @@ pub struct StreamOptions {
     /// Arbitrary sampling parameters merged into the request body last
     /// (OpenAI-compatible adapters only).
     pub sampling_params: BTreeMap<String, Value>,
+    /// HTTP response observer (`after_provider_response`); one call per
+    /// attempt, including failed and retried ones.
+    pub on_http_response: Option<ResponseObserver>,
     pub cancel: CancellationToken,
 }
 
@@ -56,6 +84,18 @@ pub struct StreamOptions {
 /// an explicit caller value as the only value on the wire.
 pub(crate) fn has_header(headers: &BTreeMap<String, String>, name: &str) -> bool {
     headers.keys().any(|key| key.eq_ignore_ascii_case(name))
+}
+
+/// `compat.promptCacheKeyMode` (`"auto"`/`"enabled"`/`"disabled"`).
+/// Unknown values fall back to `"auto"`, matching the tolerant handling of
+/// the other string-valued compat switches.
+pub(crate) fn prompt_cache_key_mode(model: &Model) -> &str {
+    model
+        .compat
+        .as_ref()
+        .and_then(|c| c.get("promptCacheKeyMode"))
+        .and_then(Value::as_str)
+        .unwrap_or("auto")
 }
 
 /// OpenCode requires its own conversation-routing header on every supported

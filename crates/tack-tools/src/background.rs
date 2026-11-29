@@ -512,7 +512,7 @@ impl BackgroundTaskManager {
         if let Some(error) = &error {
             status = format!("{status}: {error}");
         }
-        Some(json!({
+        let mut value = json!({
             "taskId": task_id,
             "command": command,
             "status": status,
@@ -521,7 +521,11 @@ impl BackgroundTaskManager {
             "output": output,
             "truncated": snapshot.truncation.truncated,
             "fullOutputPath": snapshot.full_output_path.map(|p| p.display().to_string()),
-        }))
+        });
+        if let Some(reason) = &snapshot.full_output_error {
+            value["fullOutputError"] = json!(reason);
+        }
+        Some(value)
     }
 
     /// Wait for a task to reach a terminal state, or for `timeout` to

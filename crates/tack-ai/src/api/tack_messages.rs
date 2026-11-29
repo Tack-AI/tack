@@ -557,7 +557,14 @@ async fn run(
         request.body(payload.to_string())
     };
 
-    let response = match crate::api::send_with_retry(build_request, &cancel, &payload).await {
+    let response = match crate::api::send_with_retry(
+        build_request,
+        &cancel,
+        &payload,
+        options.on_http_response.as_ref(),
+    )
+    .await
+    {
         Ok(r) => r,
         Err(e) => {
             let aborted = cancel.is_cancelled() || e.is_aborted();

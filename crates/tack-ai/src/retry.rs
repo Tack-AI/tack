@@ -96,9 +96,10 @@ const RETRYABLE_PATTERNS: &[&str] = &[
     "502",
     "503",
     "504",
-    // Cloudflare origin errors (TS #9627).
+    // Cloudflare origin errors (TS #9627, #12206: 525 is SSL handshake).
     "520",
     "524",
+    "525",
     "service unavailable",
     "serviceunavailable",
     // "temporarily" is required: a lasting provider routing/region error
@@ -153,6 +154,8 @@ const RETRYABLE_PATTERNS: &[&str] = &[
     "try your request again",
     "please retry your request",
     "repeat the request later",
+    // Codex `slow_down` / Qwen throttling wording (TS #12434).
+    "request rate increased too quickly",
     "resourceexhausted",
     "transport closed",
     // Mid-stream transport failures: reqwest reports any response-body read
@@ -584,6 +587,8 @@ mod tests {
             "The provider ended the response before it was complete.",
             "The connection to the provider was reset. Retry shortly.",
             "The provider reported a failure while generating the response.",
+            "Cloudflare 525 SSL handshake failed",
+            "request rate increased too quickly, please slow down",
             "read ECONNRESET",
             "ECONNABORTED",
             "connect ECONNREFUSED 127.0.0.1:443",

@@ -57,6 +57,11 @@ struct McpServerEntry {
     /// (most specific) wins.
     #[serde(default, rename = "toolExposure")]
     tool_exposure: std::collections::BTreeMap<String, String>,
+    /// "auto" (default: legacy `initialize`, retried with the stateless
+    /// 2026-07-28 revision when the server rejects it), "2026-07-28"
+    /// (stateless only), or "initialize" (legacy only).
+    #[serde(default)]
+    protocol: Option<String>,
 }
 
 /// Expand `${VAR}` references against the process environment (mcp.json
@@ -225,6 +230,18 @@ fn parse_entry(
             parse_exposure(value, &name, origin).map(|e| (pattern.clone(), e))
         })
         .collect();
+    let protocol = match entry.protocol.as_deref() {
+        None => tack_tools::mcp::McpProtocol::default(),
+        Some(value) => match tack_tools::mcp::McpProtocol::from_config(value) {
+            Some(protocol) => protocol,
+            None => {
+                tracing::warn!(
+                    "MCP server {name:?} in {origin}: unknown protocol {value:?} (expected auto/2026-07-28/initialize); using \"auto\""
+                );
+                tack_tools::mcp::McpProtocol::default()
+            }
+        },
+    };
     let timeout = match entry.timeout {
         Some(secs) if secs < 0.0 => {
             tracing::warn!("mcp.json entry {name:?} has a negative timeout; using the default");
@@ -259,6 +276,7 @@ fn parse_entry(
             timeout,
             exposure,
             tool_exposure,
+            protocol,
         ))
     } else if let Some(command) = entry.command {
         let env = entry
@@ -272,6 +290,7 @@ fn parse_entry(
             timeout,
             exposure,
             tool_exposure,
+            protocol,
         ))
     } else {
         Err("needs \"command\" or \"url\"".into())
@@ -359,8 +378,9 @@ fn apply_entry_flags(
     timeout: Option<Option<std::time::Duration>>,
     exposure: Option<tack_tools::mcp::McpExposure>,
     tool_exposure: Vec<(String, tack_tools::mcp::McpExposure)>,
+    protocol: tack_tools::mcp::McpProtocol,
 ) -> McpServerSpec {
-    let spec = spec.with_enabled(enabled);
+    let spec = spec.with_enabled(enabled).with_protocol(protocol);
     let spec = match timeout {
         Some(t) => spec.with_request_timeout(t),
         None => spec,
@@ -1363,5 +1383,67 @@ mod tests {
         assert!(client.sampling.is_some());
         let plugin = plugin_mcp_callbacks(&settings, mode, None, &cell, sink);
         assert!(plugin.sampling.is_some());
+    }
+}
+
+#[cfg(test)]
+mod protocol_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use tack_tools::mcp::McpProtocol;
+
+    fn specs(value: serde_json::Value) -> Vec<McpServerSpec> {
+        merge_raw_values(Some((value, "global".into())), None, false)
+            .entries
+            .into_iter()
+            .filter_map(|entry| entry.spec)
+            .collect()
+    }
+
+    /// `protocol` is optional and defaults to `auto`; unknown values warn and
+    /// fall back instead of silently negotiating differently.
+    #[test]
+    fn protocol_key_is_parsed_per_entry() {
+        let specs = specs(serde_json::json!({"mcpServers": {
+            "default": {"command": "a"},
+            "stateless": {"command": "b", "protocol": "2026-07-28"},
+            "legacy": {"url": "https://x.example/mcp", "protocol": "initialize"},
+            "unknown": {"command": "c", "protocol": "2069-01-01"}
+        }}));
+        let by_name = |name: &str| {
+            specs
+                .iter()
+                .find(|spec| spec.name == name)
+                .unwrap()
+                .protocol
+        };
+        assert_eq!(by_name("default"), McpProtocol::Auto);
+        assert_eq!(by_name("stateless"), McpProtocol::Stateless);
+        assert_eq!(by_name("legacy"), McpProtocol::Initialize);
+        assert_eq!(by_name("unknown"), McpProtocol::Auto);
+    }
+
+    /// A project entry may not override the lifecycle: only
+    /// enabled/exposure/toolExposure are mergeable.
+    #[test]
+    fn project_entry_cannot_override_protocol() {
+        let loaded = merge_raw_values(
+            Some((
+                serde_json::json!({"mcpServers": {"s": {"command": "a", "protocol": "2026-07-28"}}}),
+                "global".into(),
+            )),
+            Some((
+                serde_json::json!({"mcpServers": {"s": {"protocol": "initialize", "enabled": true}}}),
+                "project".into(),
+            )),
+            true,
+        );
+        let spec = loaded
+            .entries
+            .iter()
+            .find(|entry| entry.name == "s")
+            .and_then(|entry| entry.spec.clone())
+            .unwrap();
+        assert_eq!(spec.protocol, McpProtocol::Stateless);
     }
 }

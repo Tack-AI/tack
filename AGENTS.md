@@ -21,7 +21,7 @@ types generated from `protocol/tack-rpc.openrpc.json`:
 
 | Crate | Role |
 |---|---|
-| `tack-ai` | Model layer: unified message types, API adapters (Anthropic, OpenAI, Google, …), OAuth, provider registry + embedded 1130-model catalog |
+| `tack-ai` | Model layer: unified message types, API adapters (Anthropic, OpenAI, Google, …), OAuth, provider registry + embedded 1662-model catalog |
 | `tack-agent-core` | Agent loop, `AgentEvent`, hooks, extension/tool traits |
 | `tack-session` | JSONL session persistence (tree structure), compaction |
 | `tack-tools` | Built-in tools: read/bash/edit/write/grep/find/ls, LSP, MCP |

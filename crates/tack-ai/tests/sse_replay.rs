@@ -491,3 +491,119 @@ async fn anthropic_renamed_model_goes_to_response_model() {
     assert_eq!(message.model, "claude-test");
     assert_eq!(message.response_model.as_deref(), Some("claude-renamed"));
 }
+
+// ---------------------------------------------------------------------------
+// GitHub Copilot reasoning_opaque (upstream #12418 / #12505)
+// ---------------------------------------------------------------------------
+
+const COPILOT_OPAQUE_SSE: &str = concat!(
+    "data: {\"id\":\"c1\",\"model\":\"gpt-test\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_text\":\"Read the readme\"}}]}\n\n",
+    "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_text\":\" first.\"}}]}\n\n",
+    "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_opaque\":\"opaque-1\"}}]}\n\n",
+    "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a.rs\\\"}\"}}]}}]}\n\n",
+    "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+    "data: [DONE]\n\n",
+);
+
+fn copilot_model(base_url: &str) -> Model {
+    let mut model = openai_model(base_url);
+    model.provider = "github-copilot".to_string();
+    model.reasoning = true;
+    model
+}
+
+/// Copilot streams `reasoning_text` followed by one `reasoning_opaque` delta.
+/// The opaque value is stored on the thinking block and replayed next to the
+/// text; losing it made later turns drop the reasoning state.
+#[tokio::test]
+async fn openai_reasoning_opaque_is_stored_and_replayed() {
+    let base_url = serve_once("text/event-stream", COPILOT_OPAQUE_SSE).await;
+    let model = copilot_model(&base_url);
+    let assistant = provider_for(&model)
+        .unwrap()
+        .stream(&model, &test_context(), test_options())
+        .result()
+        .await;
+    assert_eq!(assistant.stop_reason, StopReason::ToolUse);
+
+    let signature = match &assistant.content[0] {
+        ContentBlock::Thinking {
+            thinking,
+            thinking_signature,
+            ..
+        } => {
+            assert_eq!(thinking, "Read the readme first.");
+            thinking_signature.clone().unwrap()
+        }
+        other => panic!("expected a thinking block, got {other:?}"),
+    };
+    let expected = json!({ "field": "reasoning_text", "reasoning_opaque": "opaque-1" }).to_string();
+    assert_eq!(signature, expected);
+
+    // Replay: the next request carries the text and the opaque state.
+    let (base2, captured) = serve_once_with_capture("text/event-stream", "data: [DONE]\n\n").await;
+    let model2 = copilot_model(&base2);
+    let context = Context {
+        messages: vec![Message::user("q"), Message::Assistant(assistant)],
+        ..Default::default()
+    };
+    let _ = provider_for(&model2)
+        .unwrap()
+        .stream(&model2, &context, test_options())
+        .result()
+        .await;
+    let body: serde_json::Value = serde_json::from_str(&captured.await.unwrap()).unwrap();
+    let assistant_msg = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "assistant")
+        .unwrap();
+    assert_eq!(assistant_msg["reasoning_text"], "Read the readme first.");
+    assert_eq!(assistant_msg["reasoning_opaque"], "opaque-1");
+}
+
+/// Structured `reasoning_details` win over the opaque value when a stream
+/// carries both; the opaque one is not replayed.
+#[tokio::test]
+async fn openai_reasoning_details_win_over_opaque() {
+    const SSE: &str = concat!(
+        "data: {\"id\":\"c1\",\"model\":\"gpt-test\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_text\":\"Plan.\",\"reasoning_details\":[{\"type\":\"reasoning.encrypted\",\"id\":\"call_1\",\"data\":\"encrypted\"}]}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_opaque\":\"opaque-1\"}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a.rs\\\"}\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let base_url = serve_once("text/event-stream", SSE).await;
+    let model = copilot_model(&base_url);
+    let assistant = provider_for(&model)
+        .unwrap()
+        .stream(&model, &test_context(), test_options())
+        .result()
+        .await;
+
+    let (base2, captured) = serve_once_with_capture("text/event-stream", "data: [DONE]\n\n").await;
+    let model2 = copilot_model(&base2);
+    let context = Context {
+        messages: vec![Message::user("q"), Message::Assistant(assistant)],
+        ..Default::default()
+    };
+    let _ = provider_for(&model2)
+        .unwrap()
+        .stream(&model2, &context, test_options())
+        .result()
+        .await;
+    let body: serde_json::Value = serde_json::from_str(&captured.await.unwrap()).unwrap();
+    let assistant_msg = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "assistant")
+        .unwrap();
+    assert_eq!(
+        assistant_msg["reasoning_details"],
+        json!([{ "type": "reasoning.encrypted", "id": "call_1", "data": "encrypted" }])
+    );
+    assert!(assistant_msg.get("reasoning_opaque").is_none());
+    assert!(assistant_msg.get("reasoning_text").is_none());
+}

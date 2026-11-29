@@ -295,24 +295,27 @@ pub(crate) async fn run_shell_command(
         if truncation.truncated {
             let start_line = truncation.total_lines - truncation.output_lines + 1;
             let end_line = truncation.total_lines;
-            let full_path = snapshot
-                .full_output_path
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default();
+            // Name the file only when it was written. A failed persist (full
+            // temp dir, quota, no permission) keeps the truncated text and
+            // says why, instead of printing `Full output: ` with no path.
+            let output_note = match (&snapshot.full_output_path, &snapshot.full_output_error) {
+                (Some(path), _) => format!(" Full output: {}", path.display()),
+                (None, Some(reason)) => format!(" Full output could not be saved: {reason}"),
+                (None, None) => String::new(),
+            };
             let footer = if truncation.last_line_partial {
                 format!(
-                    "\n\n[Showing last {} of line {start_line}. Full output: {full_path}]",
+                    "\n\n[Showing last {} of line {start_line}.{output_note}]",
                     format_size(truncation.output_bytes)
                 )
             } else if truncation.truncated_by == Some(TruncatedBy::Lines) {
                 format!(
-                    "\n\n[Showing lines {start_line}-{end_line} of {}. Full output: {full_path}]",
+                    "\n\n[Showing lines {start_line}-{end_line} of {}.{output_note}]",
                     truncation.total_lines
                 )
             } else {
                 format!(
-                    "\n\n[Showing lines {start_line}-{end_line} of {} ({} limit). Full output: {full_path}]",
+                    "\n\n[Showing lines {start_line}-{end_line} of {} ({} limit).{output_note}]",
                     truncation.total_lines,
                     format_size(DEFAULT_MAX_BYTES)
                 )
@@ -335,6 +338,9 @@ pub(crate) async fn run_shell_command(
                     "fullOutputPath".to_string(),
                     Value::String(path.display().to_string()),
                 );
+            }
+            if let Some(reason) = &snapshot.full_output_error {
+                details.insert("fullOutputError".to_string(), Value::String(reason.clone()));
             }
         }
 

@@ -545,6 +545,7 @@ pub(crate) async fn send_with_retry(
     build: impl Fn() -> reqwest::RequestBuilder,
     cancel: &tokio_util::sync::CancellationToken,
     body_for_debug: &serde_json::Value,
+    observer: Option<&crate::provider::ResponseObserver>,
 ) -> Result<reqwest::Response, ApiError> {
     let mut last_error = String::new();
     for attempt in 0..=MAX_RETRIES {
@@ -560,6 +561,24 @@ pub(crate) async fn send_with_retry(
         match result {
             Ok(response) => {
                 let status = response.status();
+                // Report every attempt, errors included, before the body is
+                // consumed (upstream #12502/#12376). Extensions read status
+                // and headers such as `retry-after` from this.
+                if let Some(observer) = observer {
+                    (observer.0)(crate::provider::HttpResponseInfo {
+                        status: status.as_u16(),
+                        headers: response
+                            .headers()
+                            .iter()
+                            .map(|(name, value)| {
+                                (
+                                    name.as_str().to_string(),
+                                    value.to_str().unwrap_or_default().to_string(),
+                                )
+                            })
+                            .collect(),
+                    });
+                }
                 if status.is_success() {
                     return Ok(response);
                 }
@@ -667,6 +686,56 @@ mod tests {
         assert_eq!(truncate_for_error("short"), "short");
     }
 
+    /// Upstream #12502: every HTTP attempt is reported to the observer with
+    /// its status and headers — failed and retried attempts included — before
+    /// the body is consumed, so extensions can read `retry-after`.
+    #[tokio::test]
+    async fn send_with_retry_reports_each_attempt_to_the_observer() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut first = true;
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = socket.read(&mut buf).await;
+                let response = if first {
+                    first = false;
+                    "HTTP/1.1 500 Internal Server Error\r\nretry-after: 0\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+                } else {
+                    "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+                };
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = seen.clone();
+        let observer = crate::provider::ResponseObserver(std::sync::Arc::new(move |info| {
+            recorded
+                .lock()
+                .unwrap()
+                .push((info.status, info.headers.get("retry-after").cloned()));
+        }));
+
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let client = http_client();
+        let url = format!("http://{addr}/");
+        let build = move || client.post(&url).body("{}".to_string());
+        let body = serde_json::json!({});
+        let response = send_with_retry(build, &cancel, &body, Some(&observer))
+            .await
+            .expect("second attempt succeeds");
+        assert_eq!(response.status().as_u16(), 200);
+
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            vec![(500, Some("0".to_string())), (200, None)],
+            "each attempt must be reported once, in order"
+        );
+        server.abort();
+    }
+
     #[tokio::test]
     async fn send_with_retry_races_cancel_against_hung_send() {
         // Server that accepts and never answers: send() alone would hang
@@ -696,7 +765,7 @@ mod tests {
         let body = serde_json::json!({});
         let token = cancel.clone();
         let start = std::time::Instant::now();
-        let handle = tokio::spawn(async move { send_with_retry(build, &token, &body).await });
+        let handle = tokio::spawn(async move { send_with_retry(build, &token, &body, None).await });
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         cancel.cancel();
         let result = tokio::time::timeout(std::time::Duration::from_secs(5), handle)
@@ -715,7 +784,7 @@ mod tests {
         let client = http_client();
         let build = || client.post("http://127.0.0.1:9/").body(String::new());
         let body = serde_json::json!({});
-        let result = send_with_retry(build, &cancel, &body).await;
+        let result = send_with_retry(build, &cancel, &body, None).await;
         assert!(matches!(result, Err(ApiError::Aborted)));
     }
 
@@ -731,7 +800,7 @@ mod tests {
             client.post("http://127.0.0.1:9/").body(String::new())
         };
         let body = serde_json::json!({});
-        let result = send_with_retry(build, &cancel, &body).await;
+        let result = send_with_retry(build, &cancel, &body, None).await;
         assert!(matches!(result, Err(ApiError::Failed(_))));
         assert_eq!(
             attempts.load(std::sync::atomic::Ordering::SeqCst),
@@ -753,7 +822,7 @@ mod tests {
         };
         let body = serde_json::json!({});
         let start = std::time::Instant::now();
-        let result = send_with_retry(build, &cancel, &body).await;
+        let result = send_with_retry(build, &cancel, &body, None).await;
         assert!(matches!(result, Err(ApiError::Failed(_))));
         assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(start.elapsed() < std::time::Duration::from_secs(1));
@@ -790,7 +859,7 @@ mod tests {
         let build = move || client.post(&url).body("{}".to_string());
         let body = serde_json::json!({});
         let start = std::time::Instant::now();
-        let result = send_with_retry(build, &cancel, &body).await;
+        let result = send_with_retry(build, &cancel, &body, None).await;
         assert!(matches!(result, Err(ApiError::Failed(_))));
         assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(start.elapsed() < std::time::Duration::from_secs(1));
@@ -826,7 +895,7 @@ mod tests {
         let url = format!("http://{addr}/");
         let build = move || client.post(&url).body("{}".to_string());
         let body = serde_json::json!({});
-        let result = send_with_retry(build, &cancel, &body).await;
+        let result = send_with_retry(build, &cancel, &body, None).await;
         assert!(result.is_ok(), "temporary provider body was not retried");
         assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
         server.abort();

@@ -170,7 +170,10 @@ fn write_steps(platform: ClipPlatform, env: ClipboardEnv) -> Vec<WriteStep> {
                 steps.push(WriteStep::StdinCommand("termux-clipboard-set", &[]));
             }
             if env.wayland {
-                steps.push(WriteStep::StdinCommand("wl-copy", &[]));
+                steps.push(WriteStep::StdinCommand(
+                    "wl-copy",
+                    &["--type", "text/plain"],
+                ));
             }
             if env.x11 {
                 steps.push(WriteStep::StdinCommand(
@@ -554,7 +557,7 @@ mod tests {
         assert_eq!(
             write_steps(LINUX, wayland_and_x11),
             vec![
-                WriteStep::StdinCommand("wl-copy", &[]),
+                WriteStep::StdinCommand("wl-copy", &["--type", "text/plain"]),
                 WriteStep::StdinCommand("xclip", &["-selection", "clipboard"]),
                 WriteStep::StdinCommand("xsel", &["--clipboard", "--input"]),
             ]
@@ -603,7 +606,7 @@ mod tests {
         assert_eq!(
             write_steps(LINUX, wslg),
             vec![
-                WriteStep::StdinCommand("wl-copy", &[]),
+                WriteStep::StdinCommand("wl-copy", &["--type", "text/plain"]),
                 WriteStep::PowerShellFile { wsl: true },
             ]
         );

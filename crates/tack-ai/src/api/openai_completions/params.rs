@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use serde_json::{Value, json};
 
 use super::compat::{
-    REASONING_FIELDS, ResolvedCompat, parse_legacy_encrypted_reasoning_detail,
-    parse_openai_reasoning_details,
+    ResolvedCompat, ThinkingSignature, decode_thinking_signature,
+    parse_legacy_encrypted_reasoning_detail,
 };
 use crate::provider::{CacheRetention, StreamOptions};
 use crate::transform::transform_messages;
@@ -17,6 +17,63 @@ pub(crate) fn has_auth_header(headers: &BTreeMap<String, String>) -> bool {
         let k = k.to_ascii_lowercase();
         k == "authorization" || k == "cf-aig-authorization"
     })
+}
+
+/// TS `resolveReasoningReplay`: the first `reasoning_details` signature (or,
+/// for older sessions, the encrypted details on its tool calls), else the
+/// latest Copilot `reasoning_opaque`, else the reasoning field of the first
+/// thinking block with text.
+fn resolve_reasoning_replay(
+    assistant: &crate::types::AssistantMessage,
+) -> Option<ThinkingSignature> {
+    let thinking_blocks: Vec<&ContentBlock> = assistant
+        .content
+        .iter()
+        .filter(|b| matches!(b, ContentBlock::Thinking { .. }))
+        .collect();
+    let signatures: Vec<Option<ThinkingSignature>> = thinking_blocks
+        .iter()
+        .map(|b| match b {
+            ContentBlock::Thinking {
+                thinking_signature, ..
+            } => decode_thinking_signature(thinking_signature.as_deref()),
+            _ => None,
+        })
+        .collect();
+
+    if let Some(details) = signatures.iter().flatten().find_map(|s| match s {
+        ThinkingSignature::Details(details) => Some(details.clone()),
+        _ => None,
+    }) {
+        return Some(ThinkingSignature::Details(details));
+    }
+    let legacy_details: Vec<Value> = assistant
+        .content
+        .iter()
+        .filter_map(|b| match b {
+            ContentBlock::ToolCall {
+                thought_signature, ..
+            } => parse_legacy_encrypted_reasoning_detail(thought_signature.as_deref()),
+            _ => None,
+        })
+        .collect();
+    if !legacy_details.is_empty() {
+        return Some(ThinkingSignature::Details(legacy_details));
+    }
+    if let Some((field, opaque)) = signatures.iter().flatten().rev().find_map(|s| match s {
+        ThinkingSignature::Opaque { field, opaque } => Some((field.clone(), opaque.clone())),
+        _ => None,
+    }) {
+        return Some(ThinkingSignature::Opaque { field, opaque });
+    }
+    let first_with_text = thinking_blocks.iter().position(|b| match b {
+        ContentBlock::Thinking { thinking, .. } => !thinking.trim().is_empty(),
+        _ => false,
+    })?;
+    match &signatures[first_with_text] {
+        Some(ThinkingSignature::Field(field)) => Some(ThinkingSignature::Field(field.clone())),
+        _ => None,
+    }
 }
 
 pub(crate) fn resolve_cache_retention(options: &StreamOptions) -> CacheRetention {
@@ -244,30 +301,9 @@ fn convert_messages(
                     })
                     .collect();
 
-                // reasoning_details preserved for replay (TS): a thinking
-                // signature holding a JSON detail array wins; otherwise fall
-                // back to legacy per-tool-call encrypted entries.
-                let signed_details = thinking_blocks.iter().find_map(|b| match b {
-                    ContentBlock::Thinking {
-                        thinking_signature, ..
-                    } => parse_openai_reasoning_details(thinking_signature.as_deref()),
-                    _ => None,
-                });
-                let legacy_details: Vec<Value> = a
-                    .content
-                    .iter()
-                    .filter_map(|b| match b {
-                        ContentBlock::ToolCall {
-                            thought_signature, ..
-                        } => parse_legacy_encrypted_reasoning_detail(thought_signature.as_deref()),
-                        _ => None,
-                    })
-                    .collect();
-                let preserved_details = signed_details.or(if legacy_details.is_empty() {
-                    None
-                } else {
-                    Some(legacy_details)
-                });
+                // TS `resolveReasoningReplay`: details beat Copilot's opaque
+                // state, which beats the plain reasoning field name.
+                let reasoning_replay = resolve_reasoning_replay(a);
 
                 if !non_empty_thinking.is_empty() {
                     if compat.requires_thinking_as_text {
@@ -288,18 +324,17 @@ fn convert_messages(
                         if !text.is_empty() {
                             assistant_msg["content"] = json!(text);
                         }
-                        // Replay reasoning via the field the provider used, if known
-                        // (only when structured reasoning_details didn't survive).
-                        let signature = thinking_blocks.iter().find_map(|b| match b {
-                            ContentBlock::Thinking {
-                                thinking_signature, ..
-                            } => thinking_signature.as_deref(),
+                        // Replay the reasoning text in the field the provider
+                        // used. A Copilot opaque signature keeps the field it
+                        // was recorded with.
+                        let field = match &reasoning_replay {
+                            Some(ThinkingSignature::Field(field)) => Some(field.as_str()),
+                            Some(ThinkingSignature::Opaque {
+                                field: Some(field), ..
+                            }) => Some(field.as_str()),
                             _ => None,
-                        });
-                        if preserved_details.is_none()
-                            && let Some(field) = signature
-                            && REASONING_FIELDS.contains(&field)
-                        {
+                        };
+                        if let Some(field) = field {
                             let joined = non_empty_thinking
                                 .iter()
                                 .filter_map(|b| match b {
@@ -343,8 +378,12 @@ fn convert_messages(
                 if !tool_calls.is_empty() {
                     assistant_msg["tool_calls"] = Value::Array(tool_calls);
                 }
-                if let Some(details) = preserved_details {
-                    assistant_msg["reasoning_details"] = Value::Array(details);
+                if let Some(ThinkingSignature::Details(details)) = &reasoning_replay {
+                    assistant_msg["reasoning_details"] = Value::Array(details.clone());
+                } else if let Some(ThinkingSignature::Opaque { opaque, .. }) = &reasoning_replay {
+                    // GitHub Copilot: replay the opaque reasoning state next
+                    // to the text, even when the opaque value arrived alone.
+                    assistant_msg["reasoning_opaque"] = json!(opaque);
                 }
 
                 if compat.requires_reasoning_content_on_assistant_messages
@@ -543,8 +582,20 @@ pub(crate) fn build_params(
             params["prompt_cache_options"] = json!({ "mode": "implicit", "ttl": "1h" });
         }
     } else {
-        if ((model.base_url.contains("api.openai.com") && retention != CacheRetention::None)
-            || (retention == CacheRetention::Long && compat.supports_long_cache_retention))
+        // `compat.promptCacheKeyMode` (#9442): `auto` (default) keeps the
+        // OpenAI-host / long-retention rule; `enabled` also sends it to
+        // compatible proxies; `disabled` omits it for endpoints that reject
+        // the field.
+        let wants_key = match crate::provider::prompt_cache_key_mode(model) {
+            "disabled" => false,
+            "enabled" => true,
+            _ => {
+                model.base_url.contains("api.openai.com")
+                    || (retention == CacheRetention::Long && compat.supports_long_cache_retention)
+            }
+        };
+        if wants_key
+            && retention != CacheRetention::None
             && let Some(session_id) = &options.session_id
         {
             params["prompt_cache_key"] = json!(session_id.chars().take(64).collect::<String>());
@@ -895,6 +946,66 @@ mod tests {
         assert_eq!(normalize_tool_call_id(&ascii, "openai"), "a".repeat(40));
         // Non-openai providers keep the id as-is.
         assert_eq!(normalize_tool_call_id(&id, "anthropic"), id);
+    }
+
+    /// `compat.promptCacheKeyMode` (#9442): `disabled` omits the key (also on
+    /// Azure); `enabled` sends it to any compatible host; `auto` keeps the
+    /// OpenAI-host / long-retention rule.
+    #[test]
+    fn prompt_cache_key_mode_controls_the_field() {
+        let options = StreamOptions {
+            session_id: Some("sess-1".to_string()),
+            ..Default::default()
+        };
+        let context = Context::default();
+        let build = |model: &Model, retention| {
+            let compat = get_compat(model);
+            build_params(model, &context, &options, &compat, retention)
+        };
+
+        let openai = generic_model("openai", "https://api.openai.com/v1");
+        // auto on api.openai.com: sent.
+        assert_eq!(
+            build(&openai, CacheRetention::Short)["prompt_cache_key"],
+            json!("sess-1")
+        );
+
+        // auto on a proxy: not sent unless long retention is supported.
+        let proxy = generic_model("litellm", "https://llm-proxy.example.com/v1");
+        assert!(
+            build(&proxy, CacheRetention::Short)
+                .get("prompt_cache_key")
+                .is_none()
+        );
+        assert_eq!(
+            build(&proxy, CacheRetention::Long)["prompt_cache_key"],
+            json!("sess-1")
+        );
+
+        // disabled always omits it.
+        let mut disabled = generic_model("openai", "https://api.openai.com/v1");
+        disabled.compat = Some(json!({ "promptCacheKeyMode": "disabled" }));
+        assert!(
+            build(&disabled, CacheRetention::Long)
+                .get("prompt_cache_key")
+                .is_none()
+        );
+
+        // enabled sends it to a proxy without long-retention support.
+        let mut enabled = generic_model("litellm", "https://llm-proxy.example.com/v1");
+        enabled.compat = Some(json!({ "promptCacheKeyMode": "enabled" }));
+        assert_eq!(
+            build(&enabled, CacheRetention::Short)["prompt_cache_key"],
+            json!("sess-1")
+        );
+
+        // Unknown values fall back to auto.
+        let mut unknown = generic_model("openai", "https://api.openai.com/v1");
+        unknown.compat = Some(json!({ "promptCacheKeyMode": "sometimes" }));
+        assert_eq!(
+            build(&unknown, CacheRetention::Short)["prompt_cache_key"],
+            json!("sess-1")
+        );
     }
 
     /// Moonshot/Kimi Chat Completions: Long retention writes the cache with

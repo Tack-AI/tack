@@ -6,8 +6,66 @@ notice can parse entries (same convention as TS pi).
 
 ## [Unreleased]
 
+### Added
+
+- **Upstream v1.7.0 model catalog**: the embedded catalog was regenerated from
+  the `@earendil-works/pi-ai` 1.7.0 data (1662 models across 41 providers).
+  It adds GPT-6.2 Astra/Sol, Claude Opus 5.5 / Fable 5.2, Gemini 4, GLM 5.3,
+  MiniMax-M3, Kimi K2.7/K3.1, DeepSeek v4.1, the current Qwen Token Plan
+  gateways, and the new `meta` provider (`META_API_KEY`), and drops models
+  their providers shut down (gpt-5-chat-latest, Groq's llama models,
+  devstral/pixtral, Together). Per-model `compat` data now also carries
+  upstream's mid-conversation and strict-mode flags.
+- **Provider defaults**: `default_model_for` follows upstream's
+  `defaultModelPerProvider` table instead of the first catalog entry, so
+  `--provider openai` selects GPT-6.2 Sol rather than whatever sorts first.
+- **Thinking-level changes keep the prompt cache on OpenAI Responses and
+  Codex**: models with `compat.supportsMidConvoEffort` (the GPT-6 family) now
+  send level changes as `configuration_update` input items and keep the
+  request-level effort stable. Each reply records `providerThinkingLevel` so a
+  later request can restore it. Codex pins the request to the transcript's
+  first level; the public OpenAI/Azure APIs keep `medium` and restore every
+  earlier reply's level.
+- **MCP stateless revision (`2026-07-28`)**: `mcp.json` entries accept
+  `protocol` — `"auto"` (default) keeps the legacy `initialize` handshake and
+  retries with `server/discover` only when the server rejects `initialize`;
+  `"2026-07-28"` speaks only the stateless revision; `"initialize"` keeps the
+  legacy handshake. Legacy SSE entries always use `initialize`.
+- `compat.promptCacheKeyMode` (`"auto"`/`"enabled"`/`"disabled"`) for
+  `openai-completions` and `openai-responses`: omit `prompt_cache_key` for
+  endpoints that reject it, or send it to compatible proxies.
+- Google `compat.supportsStrictMode` plus strict Gemini tool sampling: Gemini
+  3+ (including prefixed ids such as `vendor-gemini-4-argon`) sends strict
+  schemas and `functionCallingConfig.mode = "VALIDATED"`, and the compat switch
+  covers models served under ids without a version.
+- **Provider response events carry HTTP status**: extension
+  `after_provider_response` now fires once per HTTP attempt (errors and
+  retries included) with the response `status` and `headers`, so handlers can
+  read `retry-after` and rate-limit information.
+
 ### Fixed
 
+- **Prompt templates keep apostrophes and unclosed quotes intact**:
+  `doesn't` no longer opens a quote that swallows the rest of the line, `\"`
+  and `\'` inside the matching quote produce the quote character, and an
+  unclosed quote is kept as literal text (upstream #11861).
+- **Bash output never claims a missing file**: when the full-output temp file
+  cannot be written (full `/tmp`, quota, no permission) the truncated output
+  is kept and the footer says why, instead of printing `Full output: ` with an
+  empty path. Task snapshots also gain `fullOutputError`.
+- **Overflow detection ignores longer identifiers**: `request_too_large` must
+  be a complete ASCII identifier, so an unrelated `plugin_request_too_large`
+  error no longer triggers compact-and-retry (upstream #12438).
+- **GitHub Copilot tool calls**: Copilot's Responses models send an explicit
+  `strict` field (an omitted one is read as strict, which made the model
+  invent optional arguments), its Claude models opt into strict tools, and
+  Copilot's `reasoning_opaque` is stored on the thinking block and replayed
+  next to `reasoning_text` (upstream #12286/#12332/#12505).
+- **Wayland clipboard**: `wl-copy` is invoked with an explicit
+  `--type text/plain`, so clipboard managers that drop MIME-sniffed guesses
+  (for example Klipper reading `application/x-ruby`) keep the copy.
+- **Retries**: Cloudflare HTTP 525 and "request rate increased too quickly"
+  throttling are classified as transient.
 - **ACP tool output no longer distorted by Markdown clients**: tool results are
   sent as a fenced code block. JetBrains AI Chat renders ACP text
   content as Markdown, so raw shell/file output was reparsed — a `---`

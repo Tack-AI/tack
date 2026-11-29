@@ -212,7 +212,7 @@ fn catalog_qwen_v1_6_lists_and_gateways() {
         "qwen3.7-plus",
         "qwen3.8-flash",
         "qwen3.8-max",
-        "qwen4-max-preview",
+        "qwen4-max",
     ];
     for provider in [
         "qwen-token-plan-individual",
@@ -257,9 +257,9 @@ fn catalog_qwen_v1_6_lists_and_gateways() {
         }
     }
 
-    let qwen4 = builtin_model("qwen-token-plan-individual-cn", "qwen4-max-preview").unwrap();
+    let qwen4 = builtin_model("qwen-token-plan-individual-cn", "qwen4-max").unwrap();
     assert_eq!(qwen4.context_window, 1_000_000);
-    assert_eq!(qwen4.max_tokens, 393_216);
+    assert_eq!(qwen4.max_tokens, 262_144);
     assert!(qwen4.input.contains(&tack_ai::types::InputKind::Image));
 }
 
@@ -470,5 +470,32 @@ fn catalog_openai_completions_models_have_explicit_strict_mode() {
             "cerebras/{} must be non-strict",
             m.id
         );
+    }
+}
+
+/// Upstream #12329 + #12332: GitHub Copilot's Responses models must send an
+/// explicit `strict` field (Copilot reads a missing one as strict, which
+/// makes the model invent optional arguments), and its Claude models must opt
+/// into strict tools so `read`/`edit`/`write`/`bash` keep constrained sampling.
+#[test]
+fn copilot_models_declare_strict_support() {
+    for m in builtin_models("github-copilot").iter() {
+        let strict = m.compat.as_ref().and_then(|c| c.get("supportsStrictMode"));
+        let strict_tools = m.compat.as_ref().and_then(|c| c.get("supportsStrictTools"));
+        match m.api.as_str() {
+            "openai-responses" => assert_eq!(
+                strict,
+                Some(&serde_json::json!(true)),
+                "github-copilot/{} must send strict explicitly",
+                m.id
+            ),
+            "anthropic-messages" => assert_eq!(
+                strict_tools,
+                Some(&serde_json::json!(true)),
+                "github-copilot/{} must opt into strict tools",
+                m.id
+            ),
+            _ => {}
+        }
     }
 }

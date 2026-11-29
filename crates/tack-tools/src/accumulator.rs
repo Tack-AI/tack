@@ -30,7 +30,13 @@ const MAX_SPILL_BYTES: usize = 256 * 1024 * 1024;
 pub struct OutputSnapshot {
     pub content: String,
     pub truncation: TruncationResult,
+    /// Path of the full-output temp file, only when it was written.
     pub full_output_path: Option<PathBuf>,
+    /// Why the full-output file could not be written. Set only when the
+    /// output is truncated and persisting failed (temp dir full, quota, no
+    /// permission); the truncated content stays usable, but the footer must
+    /// not claim a file that does not exist.
+    pub full_output_error: Option<String>,
 }
 
 /// Temp file receiving the overflow once the in-memory cap is hit.
@@ -173,11 +179,14 @@ impl OutputAccumulator {
         } else {
             truncate_tail(&full, Some(self.max_lines), Some(self.max_bytes))
         };
-        let full_output_path = if truncation.truncated && persist_if_truncated {
-            self.persist()
-        } else {
-            None
-        };
+        let mut full_output_path = None;
+        let mut full_output_error = None;
+        if truncation.truncated && persist_if_truncated {
+            match self.persist() {
+                Ok(path) => full_output_path = Some(path),
+                Err(reason) => full_output_error = Some(reason),
+            }
+        }
         let mut content = truncation.content.clone();
         let mut truncation = truncation;
         if self.spill.as_ref().is_some_and(|spill| spill.capped) {
@@ -193,14 +202,15 @@ impl OutputAccumulator {
             content,
             truncation,
             full_output_path,
+            full_output_error,
         }
     }
 
-    fn persist(&self) -> Option<PathBuf> {
+    fn persist(&self) -> Result<PathBuf, String> {
         // Already spilling: the file holds the complete output.
         if let Some(spill) = &self.spill {
             let _ = spill.file.sync_data();
-            return Some(spill.path.clone());
+            return Ok(spill.path.clone());
         }
         // Stable path per accumulator, created once: repeated persists
         // overwrite it instead of leaking a fresh temp file per call.
@@ -212,8 +222,8 @@ impl OutputAccumulator {
             std::env::temp_dir().join(format!("{}-{id}.log", self.temp_file_prefix))
         });
         std::fs::write(path, &self.buffer)
-            .ok()
             .map(|_| path.clone())
+            .map_err(|e| format!("could not write {}: {e}", path.display()))
     }
 
     /// Remove the file persist() created, if any. Called when the owning
@@ -231,6 +241,27 @@ impl OutputAccumulator {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn failed_persist_reports_reason_and_keeps_content() {
+        // A prefix containing a separator points the persisted file into a
+        // directory that does not exist, so the write fails deterministically.
+        let mut acc = OutputAccumulator::with_in_memory_cap("tack-test-missing-dir/sub", 1024);
+        acc.max_bytes = 4;
+        acc.append(b"0123456789");
+        let snap = acc.snapshot(true);
+        assert!(snap.truncation.truncated);
+        assert!(
+            snap.full_output_path.is_none(),
+            "no path may be reported when the file was not written"
+        );
+        let reason = snap.full_output_error.expect("failure reason must be set");
+        assert!(
+            reason.contains("could not write"),
+            "unexpected reason: {reason}"
+        );
+        assert!(!snap.content.is_empty(), "truncated content must survive");
+    }
 
     #[test]
     fn small_output_stays_in_memory() {

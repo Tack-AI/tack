@@ -39,6 +39,71 @@ pub(crate) fn parse_openai_reasoning_details(signature: Option<&str>) -> Option<
     Some(arr.clone())
 }
 
+/// Decoded `thinkingSignature` replay data (TS `CompletionsThinkingSignature`).
+/// Every format ever written stays decodable, because sessions keep them.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum ThinkingSignature {
+    /// Plain reasoning field name; the text replays in that field.
+    Field(String),
+    /// OpenRouter `reasoning_details` array, replayed verbatim.
+    Details(Vec<Value>),
+    /// GitHub Copilot's opaque reasoning state, replayed next to the text.
+    /// A missing `field` means the opaque value arrived without text.
+    Opaque {
+        field: Option<String>,
+        opaque: String,
+    },
+}
+
+/// Port of TS `decodeThinkingSignature`. Only the JSON formats start with
+/// `[`/`{`; anything else must match a known reasoning field.
+pub(crate) fn decode_thinking_signature(signature: Option<&str>) -> Option<ThinkingSignature> {
+    let signature = signature?;
+    if signature.is_empty() {
+        return None;
+    }
+    if REASONING_FIELDS.contains(&signature) {
+        return Some(ThinkingSignature::Field(signature.to_string()));
+    }
+    match signature.as_bytes().first()? {
+        b'[' => parse_openai_reasoning_details(Some(signature)).map(ThinkingSignature::Details),
+        b'{' => {
+            let parsed: Value = serde_json::from_str(signature).ok()?;
+            let obj = parsed.as_object()?;
+            let opaque = obj
+                .get("reasoning_opaque")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())?
+                .to_string();
+            match obj.get("field") {
+                None => Some(ThinkingSignature::Opaque {
+                    field: None,
+                    opaque,
+                }),
+                Some(field) => {
+                    let field = field.as_str()?;
+                    REASONING_FIELDS
+                        .contains(&field)
+                        .then(|| ThinkingSignature::Opaque {
+                            field: Some(field.to_string()),
+                            opaque,
+                        })
+                }
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Port of TS `encodeThinkingSignature` for the opaque kind: `{"field":…,`
+/// `"reasoning_opaque":…}` with `field` omitted when there was no text.
+pub(crate) fn encode_opaque_signature(field: Option<&str>, opaque: &str) -> String {
+    match field {
+        Some(field) => json!({ "field": field, "reasoning_opaque": opaque }).to_string(),
+        None => json!({ "reasoning_opaque": opaque }).to_string(),
+    }
+}
+
 /// Port of TS `parseLegacyEncryptedReasoningDetail`: older sessions stored a
 /// single encrypted entry in the tool call's `thoughtSignature`.
 pub(crate) fn parse_legacy_encrypted_reasoning_detail(signature: Option<&str>) -> Option<Value> {

@@ -158,6 +158,13 @@ pub const BUILTIN_PROVIDERS: &[BuiltinProviderDef] = &[
         env_keys: &[],
     },
     BuiltinProviderDef {
+        id: "meta",
+        name: "Meta",
+        base_url: "https://api.meta.ai/v1",
+        api: "openai-responses",
+        env_keys: &["META_API_KEY"],
+    },
+    BuiltinProviderDef {
         id: "minimax",
         name: "MiniMax",
         base_url: "https://api.minimax.io/anthropic",
@@ -468,9 +475,66 @@ pub fn builtin_model(provider_id: &str, model_id: &str) -> Option<Model> {
         .cloned()
 }
 
-/// The provider's default model: the first catalog entry (catalogs list the
-/// flagship first), falling back to a bare model from the provider def.
+/// Provider defaults the upstream catalog ships separately from the model
+/// data (pi `defaultModelPerProvider`). Catalog order is not a default: it is
+/// generated per API, so picking the first entry would select whatever sorts
+/// first (e.g. `gpt-4.1` for OpenAI).
+pub const DEFAULT_MODEL_PER_PROVIDER: &[(&str, &str)] = &[
+    ("amazon-bedrock", "us.anthropic.claude-opus-5-5"),
+    ("ant-ling", "Ling-3.1-flash"),
+    ("anthropic", "claude-opus-5-5"),
+    ("azure", "gpt-6.2-sol"),
+    ("baseten", "zai-org/GLM-5.3"),
+    ("cerebras", "gpt-oss-120b"),
+    ("cloudflare-ai-gateway", "workers-ai/@cf/zai-org/glm-5.3"),
+    ("cloudflare-workers-ai", "@cf/zai-org/glm-5.3"),
+    ("deepseek", "deepseek-v4-pro"),
+    ("fireworks", "accounts/fireworks/models/kimi-k3"),
+    ("github-copilot", "gpt-6.2-sol"),
+    ("google", "gemini-4-argon"),
+    ("google-vertex", "gemini-4-argon"),
+    ("groq", "openai/gpt-oss-120b"),
+    ("huggingface", "moonshotai/Kimi-K2.7-Code"),
+    ("kimi-coding", "kimi-for-coding"),
+    ("meta", "muse-spark-1.3"),
+    ("minimax", "MiniMax-M3"),
+    ("minimax-cn", "MiniMax-M3"),
+    ("mistral", "mistral-medium-latest"),
+    ("moonshotai", "kimi-k2.7-code"),
+    ("moonshotai-cn", "kimi-k2.7-code"),
+    ("nvidia", "nvidia/nemotron-3.5-super-vl-120b-a12b"),
+    ("openai", "gpt-6.2-sol"),
+    ("openai-codex", "gpt-6.2-sol"),
+    ("opencode", "kimi-k2.7-code"),
+    ("opencode-go", "kimi-k3.1-pro"),
+    ("openrouter", "moonshotai/kimi-k2.7-code"),
+    ("qwen-token-plan", "qwen3.8-max"),
+    ("qwen-token-plan-cn", "qwen3.8-max"),
+    ("qwen-token-plan-individual", "qwen3.8-max"),
+    ("qwen-token-plan-individual-cn", "qwen3.8-max"),
+    ("radius", "balanced"),
+    ("together", "moonshotai/Kimi-K3"),
+    ("vercel-ai-gateway", "zai/glm-5.3"),
+    ("xai", "grok-4.7"),
+    ("xiaomi", "mimo-v2.6-pro"),
+    ("xiaomi-token-plan-ams", "mimo-v2.6-pro"),
+    ("xiaomi-token-plan-cn", "mimo-v2.6-pro"),
+    ("xiaomi-token-plan-sgp", "mimo-v2.6-pro"),
+    ("zai", "glm-5.3"),
+    ("zai-coding-cn", "glm-5.3"),
+];
+
+/// The provider's default model: the upstream-declared default when it exists
+/// in the catalog, else the first entry, falling back to a bare model from the
+/// provider def.
 pub fn default_model_for(provider_id: &str) -> Option<Model> {
+    if let Some((_, id)) = DEFAULT_MODEL_PER_PROVIDER
+        .iter()
+        .find(|(provider, _)| *provider == provider_id)
+        && let Some(model) = builtin_model(provider_id, id)
+    {
+        return Some(model);
+    }
     if let Some(model) = builtin_models(provider_id).first() {
         return Some(model.clone());
     }

@@ -24,8 +24,12 @@ static OVERFLOW_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         r"prompt (?:is )?too long",
         // z.ai CN endpoint token overflow.
         r"prompt exceeds max length",
-        // Anthropic request byte-size overflow (HTTP 413).
-        r"request_too_large",
+        // Anthropic request byte-size overflow (HTTP 413). Matched as a whole
+        // ASCII identifier only: `plugin_request_too_large` is some other
+        // error, not a context overflow (upstream #12438). Rust's regex has no
+        // lookaround, so the boundaries consume a character — fine, because
+        // only `is_match` is used.
+        r"(?:^|[^a-z0-9_])request_too_large(?:[^a-z0-9_]|$)",
         // Amazon Bedrock.
         r"input is too long for requested model",
         // OpenAI (Completions & Responses API).
@@ -260,6 +264,43 @@ mod tests {
                 "expected overflow for {provider}: {error}"
             );
         }
+    }
+
+    #[test]
+    fn request_too_large_must_be_a_complete_identifier() {
+        // Regression for upstream #12438/#12343: only the whole error code
+        // counts. A longer identifier that merely contains it is a different
+        // error and must not trigger compact-and-retry.
+        for ok in [
+            "request_too_large",
+            r#"400 {"error":{"type":"request_too_large","message":"Request exceeds the maximum size"}}"#,
+            "Anthropic error: REQUEST_TOO_LARGE",
+        ] {
+            assert!(
+                is_context_overflow(&error_msg("anthropic", ok), None),
+                "{ok}"
+            );
+        }
+        for not_ok in [
+            r#"400 {"code":"plugin_request_too_large","message":"plugin input rejected"}"#,
+            "400 invalid_request_error: my_plugin_request_too_large_flag was set",
+            "Unknown error code xrequest_too_large",
+            "Unknown error code request_too_large2",
+            "Unknown error code request_too_large_flag",
+        ] {
+            assert!(
+                !is_context_overflow(&error_msg("anthropic", not_ok), Some(200_000)),
+                "{not_ok}"
+            );
+        }
+        // A 413 status still wins regardless of the body text.
+        assert!(is_context_overflow(
+            &error_msg(
+                "custom-provider",
+                r#"413: {"code":"plugin_request_too_large","message":"request too large"}"#
+            ),
+            None
+        ));
     }
 
     #[test]

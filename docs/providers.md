@@ -80,6 +80,22 @@ For `openai-completions` models, these compatibility overrides are available:
 | `sendSessionAffinityHeaders` | `true` for OpenRouter endpoints, otherwise `false` | Route a conversation to the same provider replica. OpenRouter uses `x-session-id`; `openai` format sends `session_id`, `x-client-request-id`, and `x-session-affinity`; `openai-nosession` omits `session_id`. `cacheRetention: "none"` disables these generated headers. Embedded Baseten models opt in, and existing Fireworks/Cloudflare flags are honored. |
 | `sessionAffinityFormat` | `"openrouter"` for OpenRouter, otherwise `"openai"` | Select the header set above. Explicit request headers override generated values case-insensitively. OpenCode/OpenCode Go independently send `x-opencode-session` on every supported API, even with caching disabled. |
 
+For `openai-responses` / `openai-codex-responses` models:
+
+| `compat` key | Default | Behavior |
+| --- | --- | --- |
+| `supportsStrictMode` | `false` | Send an explicit `strict` field on function tools. Copilot's Responses backends read an omitted field as strict, so its models opt in (ordinary tools then send `strict: false`, tools with JSON-schema constrained sampling `true`). |
+| `supportsMidConvoEffort` | `false` | Carry thinking-level changes as `configuration_update` input items instead of the request's `reasoning.effort`, so switching levels keeps the prompt cache. Codex pins the request effort to the transcript's first level; the public APIs keep `medium`. The reply records `providerThinkingLevel` so a later request can replay it. |
+| `promptCacheKeyMode` | `"auto"` | `"auto"` keeps the OpenAI-host / long-retention rule (`openai-completions`) or sends while caching is active (`openai-responses`); `"enabled"` also sends it to compatible proxies; `"disabled"` never sends `prompt_cache_key`, for endpoints that reject it. |
+
+For `anthropic-messages` models, `supportsStrictTools` (default `false`) sends
+strict JSON-schema tools when a tool opts into constrained sampling; GitHub
+Copilot's Claude models opt in.
+
+For `google-generative-ai` / `google-vertex` models, `supportsStrictMode`
+overrides the Gemini-version detection: Gemini 3+ (by unanchored model id) would
+otherwise get strict schemas plus `functionCallingConfig.mode = "VALIDATED"`.
+
 ## Current catalog/provider migrations
 
 - **Azure** uses provider id `azure` for both Responses and Foundry Chat
@@ -179,7 +195,7 @@ overridable per model in models.json. No login or API key needed.
 
 ## Model catalog
 
-The embedded catalog (build-time snapshot, 1179 models) is converted from
+The embedded catalog (build-time snapshot, 1662 models) is converted from
 the published `@earendil-works/pi-ai` package data: context windows, max
 tokens, reasoning flags, costs, and per-model `compat` quirks all come from
 the catalog. `/models refresh` can pull the latest catalog from npm

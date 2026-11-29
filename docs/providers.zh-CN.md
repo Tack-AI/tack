@@ -76,6 +76,21 @@ TS pi 行为一致）。本地 provider 探测到的目录与 models.json 的
 | `sendSessionAffinityHeaders` | OpenRouter 端点为 `true`，其余为 `false` | 让同一会话路由到相同 provider 副本。OpenRouter 使用 `x-session-id`；`openai` 格式发送 `session_id`、`x-client-request-id`、`x-session-affinity`；`openai-nosession` 省略 `session_id`。`cacheRetention: "none"` 时不生成这些头。内嵌 Baseten 模型显式启用，既有 Fireworks/Cloudflare 标志也会生效。 |
 | `sessionAffinityFormat` | OpenRouter 为 `"openrouter"`，其余为 `"openai"` | 选择上述请求头组合。显式请求头按大小写不敏感覆盖生成值。OpenCode/OpenCode Go 另在所有支持的 API 上发送 `x-opencode-session`，即使禁用缓存也不受影响。 |
 
+`openai-responses` / `openai-codex-responses` 模型还支持：
+
+| `compat` 字段 | 默认值 | 行为 |
+| --- | --- | --- |
+| `supportsStrictMode` | `false` | 为 function tool 显式发送 `strict` 字段。Copilot 的 Responses 后端会把缺省字段当 strict，因此其模型显式启用（普通工具发 `strict: false`，启用 JSON-schema 受限采样的工具发 `true`）。 |
+| `supportsMidConvoEffort` | `false` | 思考等级变化以 `configuration_update` input item 表达，而不是改请求级 `reasoning.effort`，切换等级仍能保留 prompt cache。Codex 把请求 effort 固定为 transcript 中最早记录的等级；公开 API 固定为 `medium`。回复会记录 `providerThinkingLevel`，供后续请求回放。 |
+| `promptCacheKeyMode` | `"auto"` | `"auto"` 保持 OpenAI host / 长缓存规则（`openai-completions`）或在缓存生效时发送（`openai-responses`）；`"enabled"` 也向兼容代理发送；`"disabled"` 永不发送 `prompt_cache_key`，用于拒绝该字段的端点。 |
+
+`anthropic-messages` 模型支持 `supportsStrictTools`（默认 `false`）：工具声明
+JSON-schema 受限采样时发送 strict schema；GitHub Copilot 的 Claude 模型显式启用。
+
+`google-generative-ai` / `google-vertex` 的 `supportsStrictMode` 覆盖 Gemini 版本
+探测：Gemini 3+（按不锚定的 model id 匹配）否则会得到 strict schema 与
+`functionCallingConfig.mode = "VALIDATED"`。
+
 ## 当前目录与 provider 迁移
 
 - **Azure** 的 provider id 统一为 `azure`，同时覆盖 Responses 与 Foundry
@@ -168,7 +183,7 @@ TS pi 一致。metadata server 的 base URL 可用 `TACK_GCE_METADATA_URL`
 
 ## 模型目录
 
-内嵌目录（构建时快照，1179 个模型）转换自已发布的
+内嵌目录（构建时快照，1662 个模型）转换自已发布的
 `@earendil-works/pi-ai` 包数据：上下文窗口、max tokens、推理标志、成本、
 逐模型 `compat` 怪癖全部来自目录。`/models refresh` 可从 npm 拉取最新目录
 （详见 [features.md](features.zh-CN.md) §模型目录在线刷新）。

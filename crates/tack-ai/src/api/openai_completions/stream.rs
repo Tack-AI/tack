@@ -2,7 +2,8 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use super::compat::{
-    REASONING_FIELDS, append_openai_reasoning_detail, get_compat, is_openai_reasoning_detail,
+    REASONING_FIELDS, append_openai_reasoning_detail, encode_opaque_signature, get_compat,
+    is_openai_reasoning_detail,
 };
 use super::params::{
     build_params, grammar_constraint_map, has_auth_header, resolve_cache_retention,
@@ -215,7 +216,14 @@ pub(crate) async fn run(
         request.body(params.to_string())
     };
 
-    let response = match crate::api::send_with_retry(build_request, &cancel, &params).await {
+    let response = match crate::api::send_with_retry(
+        build_request,
+        &cancel,
+        &params,
+        options.on_http_response.as_ref(),
+    )
+    .await
+    {
         Ok(r) => r,
         Err(e) => {
             let aborted = cancel.is_cancelled() || e.is_aborted();
@@ -253,6 +261,11 @@ pub(crate) async fn run(
     // them in memory during streaming and serialize once when the stream
     // settles (TS streamedReasoningDetails).
     let mut streamed_reasoning_details: Vec<Value> = Vec::new();
+    // GitHub Copilot sends one opaque reasoning value per segment; like its
+    // VS Code client, the latest one is replayed with the concatenated text
+    // (upstream #12418).
+    let mut streamed_reasoning_field: Option<String> = None;
+    let mut streamed_reasoning_opaque: Option<String> = None;
 
     loop {
         let chunk: Value = match sse.next_json("OpenAI SSE chunk").await {
@@ -356,12 +369,20 @@ pub(crate) async fn run(
         });
         if let Some(field) = reasoning_field {
             let text = delta[*field].as_str().unwrap_or("");
+            // opencode-go labels its content-block reasoning as
+            // `reasoning_content` on replay (upstream).
+            let signature_field = if model.provider == "opencode-go" && *field == "reasoning" {
+                "reasoning_content"
+            } else {
+                field
+            };
+            streamed_reasoning_field = Some(signature_field.to_string());
             let pos = match output.content.last() {
                 Some(ContentBlock::Thinking { .. }) => output.content.len() - 1,
                 _ => {
                     output.content.push(ContentBlock::Thinking {
                         thinking: String::new(),
-                        thinking_signature: Some((*field).to_string()),
+                        thinking_signature: Some(signature_field.to_string()),
                         redacted: None,
                     });
                     let pos = output.content.len() - 1;
@@ -416,6 +437,30 @@ pub(crate) async fn run(
                 }
                 append_openai_reasoning_detail(&mut streamed_reasoning_details, detail.clone());
             }
+        }
+
+        // GitHub Copilot's opaque reasoning state: replay metadata only, kept
+        // until the block finalizes. It can arrive without any reasoning text.
+        if let Some(opaque) = delta.get("reasoning_opaque").and_then(Value::as_str)
+            && !opaque.is_empty()
+        {
+            if !matches!(output.content.last(), Some(ContentBlock::Thinking { .. })) {
+                output.content.push(ContentBlock::Thinking {
+                    thinking: String::new(),
+                    thinking_signature: None,
+                    redacted: None,
+                });
+                let pos = output.content.len() - 1;
+                coalescer.push(
+                    &sender,
+                    &output,
+                    AssistantMessageEvent::ThinkingStart {
+                        content_index: pos,
+                        partial: output.clone(),
+                    },
+                );
+            }
+            streamed_reasoning_opaque = Some(opaque.to_string());
         }
 
         // Tool calls.
@@ -596,11 +641,17 @@ pub(crate) async fn run(
     }
 
     // --- termination ---
-    // Serialize streamed reasoning_details once, onto the thinking block(s)
-    // (TS applyStreamedReasoningDetails at thinking_end).
-    if !streamed_reasoning_details.is_empty()
-        && let Ok(signature) = serde_json::to_string(&streamed_reasoning_details)
-    {
+    // Serialize streamed replay data once, onto the thinking block(s)
+    // (TS applyStreamedReplayData at thinking_end). Without either, the block
+    // keeps the reasoning field name it was created with.
+    let replay_signature = if !streamed_reasoning_details.is_empty() {
+        serde_json::to_string(&streamed_reasoning_details).ok()
+    } else {
+        streamed_reasoning_opaque
+            .as_deref()
+            .map(|opaque| encode_opaque_signature(streamed_reasoning_field.as_deref(), opaque))
+    };
+    if let Some(signature) = replay_signature {
         for block in &mut output.content {
             if let ContentBlock::Thinking {
                 thinking_signature, ..

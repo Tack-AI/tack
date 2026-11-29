@@ -92,6 +92,37 @@ pub struct McpServerSpec {
     /// order, so pi's first-match rule is upgraded to a deterministic
     /// specificity rule.
     pub tool_exposure: Vec<(String, McpExposure)>,
+    /// MCP lifecycle (mcp.json `protocol`): legacy `initialize` (default),
+    /// stateless `2026-07-28`, or `auto` (legacy first, retried with the
+    /// stateless revision when the server rejects `initialize`).
+    pub protocol: McpProtocol,
+}
+
+/// MCP protocol lifecycle (upstream `mcpServers[].protocol`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum McpProtocol {
+    /// Legacy `initialize` first; retried with `server/discover` (the
+    /// stateless 2026-07-28 revision) when the server rejects `initialize`.
+    /// Legacy servers see no change unless they reject the handshake.
+    #[default]
+    Auto,
+    /// Speak only the stateless 2026-07-28 revision (`server/discover`).
+    Stateless,
+    /// Speak only the legacy `initialize` handshake.
+    Initialize,
+}
+
+impl McpProtocol {
+    /// Parse mcp.json `protocol`. `"auto"` and the explicit revision names
+    /// are accepted; unknown values are rejected so the caller can warn.
+    pub fn from_config(value: &str) -> Option<Self> {
+        match value {
+            "auto" => Some(Self::Auto),
+            "2026-07-28" => Some(Self::Stateless),
+            "initialize" | "2025-11-25" | "2025-06-18" | "2025-03-26" => Some(Self::Initialize),
+            _ => None,
+        }
+    }
 }
 
 /// Default per-request timeout when the spec does not set one (matches TS
@@ -242,6 +273,7 @@ impl McpServerSpec {
             request_timeout: None,
             exposure: McpExposure::default(),
             tool_exposure: Vec::new(),
+            protocol: McpProtocol::default(),
         }
     }
 
@@ -257,6 +289,7 @@ impl McpServerSpec {
             request_timeout: None,
             exposure: McpExposure::default(),
             tool_exposure: Vec::new(),
+            protocol: McpProtocol::default(),
         }
     }
 
@@ -272,7 +305,14 @@ impl McpServerSpec {
             request_timeout: None,
             exposure: McpExposure::default(),
             tool_exposure: Vec::new(),
+            protocol: McpProtocol::default(),
         }
+    }
+
+    /// Select the MCP lifecycle (`protocol` in mcp.json).
+    pub fn with_protocol(mut self, protocol: McpProtocol) -> Self {
+        self.protocol = protocol;
+        self
     }
 
     /// Attach an OAuth config (HTTP/SSE only).
@@ -1111,15 +1151,57 @@ impl rmcp::transport::streamable_http_client::StreamableHttpClient for ProviderA
     }
 }
 
-async fn connect_spec_transport(
+/// One lifecycle attempt failed. A retry must build a fresh transport: a
+/// half-initialized child or HTTP session cannot be reused.
+enum EstablishError {
+    Setup(String),
+    /// Boxed: `ClientInitializeError` is ~390 bytes and would otherwise make
+    /// every `Result` in the connect path large.
+    Init(Box<rmcp::service::ClientInitializeError>, &'static str),
+}
+
+impl std::fmt::Display for EstablishError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            EstablishError::Setup(message) => f.write_str(message),
+            EstablishError::Init(error, transport) => write!(f, "{error} ({transport})"),
+        }
+    }
+}
+
+/// Does this initialize failure mean the server only speaks the stateless
+/// 2026-07-28 revision? Upstream `isStatelessRevisionError`: an unsupported
+/// protocol version or a missing `initialize` method.
+fn is_stateless_revision_error(error: &EstablishError) -> bool {
+    let EstablishError::Init(error, _) = error else {
+        return false;
+    };
+    match error.as_ref() {
+        rmcp::service::ClientInitializeError::NoCompatibleProtocolVersion { .. } => true,
+        rmcp::service::ClientInitializeError::JsonRpcError(data) => matches!(
+            data.code,
+            rmcp::model::ErrorCode::UNSUPPORTED_PROTOCOL_VERSION
+                | rmcp::model::ErrorCode::METHOD_NOT_FOUND
+        ),
+        _ => false,
+    }
+}
+
+/// The stateless revision's lifecycle: `server/discover`, no `initialize`.
+fn stateless_lifecycle() -> rmcp::service::ClientLifecycleMode {
+    rmcp::service::ClientLifecycleMode::Discover {
+        preferred_versions: vec![rmcp::model::ProtocolVersion::V_2026_07_28],
+    }
+}
+
+/// Build a fresh transport and run one handshake with the given lifecycle.
+async fn establish_once(
     spec: &McpServerSpec,
-    callbacks: McpClientCallbacks,
-    connector: Option<McpConnector>,
-) -> Result<McpConnection, String> {
-    use rmcp::ServiceExt;
-    let shared = Arc::new(HandlerShared::new(spec.name.clone()));
-    let handler = TackClientHandler::with_shared(spec.name.clone(), callbacks, shared.clone());
-    let service = match &spec.transport {
+    handler: &TackClientHandler,
+    lifecycle: rmcp::service::ClientLifecycleMode,
+) -> Result<RunningService<RoleClient, TackClientHandler>, EstablishError> {
+    use rmcp::service::ClientServiceExt;
+    match &spec.transport {
         McpTransport::Stdio {
             command,
             args,
@@ -1149,13 +1231,14 @@ async fn connect_spec_transport(
                 const CREATE_NO_WINDOW: u32 = 0x08000000;
                 command.creation_flags(CREATE_NO_WINDOW);
             }
-            let transport = TokioChildProcess::new(command)
-                .map_err(|e| format!("failed to spawn MCP server {}: {e}", spec.name))?;
+            let transport = TokioChildProcess::new(command).map_err(|e| {
+                EstablishError::Setup(format!("failed to spawn MCP server {}: {e}", spec.name))
+            })?;
             handler
                 .clone()
-                .serve(transport)
+                .serve_with_lifecycle(transport, lifecycle)
                 .await
-                .map_err(|e| format!("MCP initialize failed for {}: {e}", spec.name))?
+                .map_err(|e| EstablishError::Init(Box::new(e), "stdio"))
         }
         McpTransport::Http { url, headers } => {
             use std::collections::HashMap;
@@ -1163,9 +1246,10 @@ async fn connect_spec_transport(
             let mut custom_headers: HashMap<http::HeaderName, http::HeaderValue> = HashMap::new();
             for (k, v) in headers {
                 let name = http::HeaderName::from_str(k)
-                    .map_err(|e| format!("bad header name {k:?}: {e}"))?;
-                let value = http::HeaderValue::from_str(v)
-                    .map_err(|e| format!("bad header value for {k:?}: {e}"))?;
+                    .map_err(|e| EstablishError::Setup(format!("bad header name {k:?}: {e}")))?;
+                let value = http::HeaderValue::from_str(v).map_err(|e| {
+                    EstablishError::Setup(format!("bad header value for {k:?}: {e}"))
+                })?;
                 custom_headers.insert(name, value);
             }
             let mut config =
@@ -1173,39 +1257,77 @@ async fn connect_spec_transport(
                     url.as_str(),
                 );
             config.custom_headers = custom_headers;
-            let service_result = if let Some(resolver) = spec.provider_token.clone() {
+            if let Some(resolver) = spec.provider_token.clone() {
                 let transport = StreamableHttpClientTransport::with_client(
                     ProviderAuthHttpClient::new(resolver),
                     config,
                 );
-                handler.clone().serve(transport).await
+                handler
+                    .clone()
+                    .serve_with_lifecycle(transport, lifecycle)
+                    .await
+                    .map_err(|e| EstablishError::Init(Box::new(e), "HTTP"))
             } else {
                 let transport = StreamableHttpClientTransport::from_config(config);
-                handler.clone().serve(transport).await
-            };
-            service_result.map_err(|e| {
-                let challenge = e
-                    .auth_challenge()
-                    .map(|header| format!("; WWW-Authenticate: {header}"))
-                    .unwrap_or_default();
-                format!(
-                    "MCP initialize failed for {} (HTTP): {e}{challenge}",
-                    spec.name
-                )
-            })?
+                handler
+                    .clone()
+                    .serve_with_lifecycle(transport, lifecycle)
+                    .await
+                    .map_err(|e| EstablishError::Init(Box::new(e), "HTTP"))
+            }
         }
         McpTransport::Sse { url, headers } => {
             let headers: std::collections::HashMap<String, String> =
                 headers.iter().cloned().collect();
             let transport = crate::mcp_sse::SseClientTransport::connect(url, &headers)
-                .map_err(|e| format!("MCP SSE connect failed for {}: {e}", spec.name))?;
+                .map_err(|e| EstablishError::Setup(format!("MCP SSE connect failed: {e}")))?;
             handler
                 .clone()
-                .serve(transport)
+                .serve_with_lifecycle(transport, lifecycle)
                 .await
-                .map_err(|e| format!("MCP initialize failed for {} (SSE): {e}", spec.name))?
+                .map_err(|e| EstablishError::Init(Box::new(e), "SSE"))
         }
-    };
+    }
+}
+
+async fn connect_spec_transport(
+    spec: &McpServerSpec,
+    callbacks: McpClientCallbacks,
+    connector: Option<McpConnector>,
+) -> Result<McpConnection, String> {
+    let shared = Arc::new(HandlerShared::new(spec.name.clone()));
+    let handler = TackClientHandler::with_shared(spec.name.clone(), callbacks, shared.clone());
+    let legacy = rmcp::service::ClientLifecycleMode::Initialize;
+    // The legacy SSE transport has no stateless revision; asking for it
+    // would only fail the connection.
+    let stateless_capable = !matches!(spec.transport, McpTransport::Sse { .. });
+
+    let service = match spec.protocol {
+        McpProtocol::Initialize => establish_once(spec, &handler, legacy).await,
+        McpProtocol::Stateless => establish_once(spec, &handler, stateless_lifecycle()).await,
+        McpProtocol::Auto => match establish_once(spec, &handler, legacy).await {
+            Ok(service) => Ok(service),
+            Err(error) if stateless_capable && is_stateless_revision_error(&error) => {
+                tracing::info!(
+                    server = %spec.name,
+                    "MCP server rejected the legacy initialize handshake; retrying with the stateless 2026-07-28 revision"
+                );
+                establish_once(spec, &handler, stateless_lifecycle()).await
+            }
+            Err(error) => Err(error),
+        },
+    }
+    .map_err(|e| match e {
+        EstablishError::Init(_, transport) => {
+            format!(
+                "MCP initialize failed for {} ({}): {e}",
+                spec.name, transport
+            )
+        }
+        EstablishError::Setup(message) => {
+            format!("MCP initialize failed for {}: {message}", spec.name)
+        }
+    })?;
     finish_connection(Some(spec.clone()), service, shared, connector).await
 }
 
@@ -2264,6 +2386,62 @@ pub fn plugin_capabilities(conn: &Arc<McpConnection>) -> Vec<McpPluginTool> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::sanitize_tool_name;
+    use crate::mcp::{EstablishError, McpProtocol, McpServerSpec, is_stateless_revision_error};
+
+    /// `protocol` accepts the upstream values; everything else is rejected so
+    /// the config layer can warn instead of silently connecting differently.
+    #[test]
+    fn protocol_config_values() {
+        assert_eq!(McpProtocol::from_config("auto"), Some(McpProtocol::Auto));
+        assert_eq!(
+            McpProtocol::from_config("2026-07-28"),
+            Some(McpProtocol::Stateless)
+        );
+        assert_eq!(
+            McpProtocol::from_config("initialize"),
+            Some(McpProtocol::Initialize)
+        );
+        assert_eq!(
+            McpProtocol::from_config("2025-11-25"),
+            Some(McpProtocol::Initialize)
+        );
+        assert_eq!(McpProtocol::from_config("2069-01-01"), None);
+        assert_eq!(McpProtocol::default(), McpProtocol::Auto);
+        let spec = McpServerSpec::http("s".into(), "http://x".into(), Vec::new())
+            .with_protocol(McpProtocol::Stateless);
+        assert_eq!(spec.protocol, McpProtocol::Stateless);
+    }
+
+    /// Upstream `isStatelessRevisionError`: only an unsupported protocol
+    /// version or a missing `initialize` method triggers the stateless retry.
+    #[test]
+    fn stateless_retry_is_limited_to_revision_rejections() {
+        use rmcp::model::{ErrorCode, ErrorData};
+        let json_error = |code| {
+            EstablishError::Init(
+                Box::new(rmcp::service::ClientInitializeError::JsonRpcError(
+                    ErrorData {
+                        code,
+                        message: "nope".into(),
+                        data: None,
+                    },
+                )),
+                "stdio",
+            )
+        };
+        assert!(is_stateless_revision_error(&json_error(
+            ErrorCode::UNSUPPORTED_PROTOCOL_VERSION
+        )));
+        assert!(is_stateless_revision_error(&json_error(
+            ErrorCode::METHOD_NOT_FOUND
+        )));
+        assert!(!is_stateless_revision_error(&json_error(
+            ErrorCode::INVALID_REQUEST
+        )));
+        assert!(!is_stateless_revision_error(&EstablishError::Setup(
+            "spawn failed".to_string()
+        )));
+    }
 
     /// Credential stripping mirrors the v3 process carrier's rule:
     /// sensitive inherited vars are `env_remove`d unless the server

@@ -16,34 +16,67 @@ pub struct PromptTemplate {
 }
 
 /// Parse command arguments respecting quoted strings (bash-style).
+///
+/// Port of upstream `parseCommandArgs` after pi #11861: quotes only open at
+/// the start of an argument, so an apostrophe inside a word (`doesn't`) stays
+/// literal; `\"` / `\'` inside the matching quote yields the quote character;
+/// and an unclosed quote is kept as text and re-parsed from where it opened
+/// instead of swallowing the rest of the line.
 pub fn parse_command_args(args_string: &str) -> Vec<String> {
+    let chars: Vec<char> = args_string.chars().collect();
     let mut args = Vec::new();
     let mut current = String::new();
+    // Tracks whether a token has started, so quoted empty strings ("" or '')
+    // are kept as arguments.
+    let mut has_token = false;
     let mut in_quote: Option<char> = None;
+    // Where the open quote started, so an unclosed quote can be re-read as
+    // literal text.
+    let mut quote_start = 0usize;
 
-    for c in args_string.chars() {
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
         match in_quote {
             Some(q) => {
-                if c == q {
+                if c == '\\' && chars.get(i + 1) == Some(&q) {
+                    current.push(q);
+                    i += 1;
+                } else if c == q {
                     in_quote = None;
                 } else {
                     current.push(c);
                 }
             }
             None => {
-                if c == '"' || c == '\'' {
+                if (c == '"' || c == '\'') && !has_token {
                     in_quote = Some(c);
+                    quote_start = i;
+                    has_token = true;
                 } else if c.is_whitespace() {
-                    if !current.is_empty() {
+                    if has_token {
                         args.push(std::mem::take(&mut current));
+                        has_token = false;
                     }
                 } else {
                     current.push(c);
+                    has_token = true;
                 }
             }
         }
+
+        if in_quote.is_some() && i == chars.len() - 1 {
+            // Unclosed quote: keep the quote character as text and parse the
+            // rest normally (current is empty here, because a quote only opens
+            // a new argument).
+            in_quote = None;
+            current = chars[quote_start].to_string();
+            i = quote_start;
+        }
+        i += 1;
     }
-    if !current.is_empty() {
+
+    if has_token {
         args.push(current);
     }
     args
@@ -280,6 +313,48 @@ mod tests {
             vec!["a", "b c", "d e"]
         );
         assert_eq!(parse_command_args(""), Vec::<String>::new());
+
+        // #11861: quotes only open at the start of an argument, so
+        // apostrophes inside words stay literal.
+        assert_eq!(
+            parse_command_args("why doesn't the user's cache work"),
+            vec!["why", "doesn't", "the", "user's", "cache", "work"]
+        );
+
+        // #11861: escaped quotes inside the matching quote are literal.
+        assert_eq!(
+            parse_command_args(r#""quoted \"text\"""#),
+            vec![r#"quoted "text""#]
+        );
+        assert_eq!(
+            parse_command_args(r#"'it\'s here' next"#),
+            vec!["it's here", "next"]
+        );
+        // Other backslashes stay literal so Windows paths survive.
+        assert_eq!(
+            parse_command_args(r#""C:\dir\file" '\\server\share'"#),
+            vec![r#"C:\dir\file"#, r#"\\server\share"#]
+        );
+        // Outside quotes a backslash is literal.
+        assert_eq!(parse_command_args(r#"say \"hi"#), vec!["say", r#"\"hi"#]);
+
+        // #11861: an unclosed quote is kept as text instead of swallowing
+        // the rest of the line.
+        assert_eq!(
+            parse_command_args("'tis the season"),
+            vec!["'tis", "the", "season"]
+        );
+        assert_eq!(
+            parse_command_args("say \"hello world"),
+            vec!["say", "\"hello", "world"]
+        );
+        assert_eq!(parse_command_args("a '"), vec!["a", "'"]);
+        assert_eq!(parse_command_args("\"abc\\\""), vec!["\"abc\\\""]);
+
+        // Quoted empty strings keep their position (#10867).
+        assert_eq!(parse_command_args("\"\" \" \""), vec!["", " "]);
+        assert_eq!(parse_command_args("a '' c"), vec!["a", "", "c"]);
+        assert_eq!(parse_command_args("a \"\""), vec!["a", ""]);
     }
 
     /// Regression for pi #9830: an unreadable template must be skipped

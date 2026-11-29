@@ -246,6 +246,7 @@ Tack 从四级读取配置，**后加载的层级覆盖先加载的**（部分�
 | `exposure` | 服务器工具到达模型的方式：`"direct"`（默认——像内置工具一样声明）、`"deferred"`（不声明；`tool_search` 按需加载，系统提示的 “Deferred MCP tools” 段会列出这些服务器）、`"hidden"`（完全不可达）。兼容 pi 的 `"codemode"`/`"codemode-deferred"`，映射为 `"deferred"`（tack 没有 codemode 工具） |
 | `toolExposure` | 按工具覆盖 `exposure`：键为精确工具名或 `*` 通配（如 `{"search_code": "direct", "delete_*": "hidden"}`）。精确名优先；多个通配匹配时最长（最具体）者胜——这是对 pi “首个匹配”规则的有意改进（JSON 对象不保序） |
 | `oauth` | `true` 或对象——远程 server 的 OAuth 2.1 授权（PKCE + 动态注册，令牌缓存 `mcp-tokens.json` 并自动续期）。对象键：`clientId`、`clientSecret`（预注册客户端）、`scopes`（数组）、`callbackPort`（固定回环端口，用于重定向 URI 固定的提供商）、`callbackUrl`（完整重定向 URI 覆盖；必须是 `localhost`/`127.0.0.1`/`[::1]` 上的纯 HTTP）、`authServerMetadataUrl`（替代发现流程的 metadata 文档；除 loopback 外必须 HTTPS） |
+| `protocol` | MCP 生命周期：`"auto"`（默认）先走旧的 `initialize` 握手，仅在 server 拒绝 `initialize` 时改用 `server/discover`（无状态 `2026-07-28` 修订版）重试；`"2026-07-28"` 只用无状态修订版；`"initialize"`（也接受 `"2025-11-25"`、`"2025-06-18"`、`"2025-03-26"`）只用旧握手。旧式 SSE 条目始终走 `initialize` |
 | `auth.provider` | 在 Streamable HTTP 上复用模型 provider 凭据。仅允许全局文件或扩展清单（禁止项目/RPC/session 注入）；provider 必须非空且使用 HTTPS，只有精确的 `localhost`/`127.0.0.1`/`[::1]` 可用 HTTP。每个 POST/流式 GET/DELETE 都重新解析 `tack login --provider <id>` 的认证（含 OAuth 刷新和派生 API key）；provider token 覆盖静态 `Authorization`，缺失时保留静态头。配置后始终禁用 MCP OAuth。`tack mcp login/logout` 会引导到 provider 命令，不会误删其他 MCP token。 |
 
 全局与受信任项目文件按以下规则合并：项目条目同时不含 `command`、`url`、

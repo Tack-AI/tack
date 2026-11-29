@@ -56,6 +56,11 @@ pub struct ResponsesCompat {
     pub supports_long_cache_retention: Option<bool>,
     pub supports_strict_mode: Option<bool>,
     pub supports_explicit_prompt_cache_mode: Option<bool>,
+    /// Whether a changed thinking level is carried by
+    /// `configuration_update` input items instead of the request's
+    /// `reasoning.effort`, so a level switch keeps the prompt cache
+    /// (upstream #12269/#12437).
+    pub supports_mid_convo_effort: Option<bool>,
     /// `"openrouter"`, `"openai"`, or `"openai-nosession"`.
     pub session_affinity_format: Option<String>,
 }
@@ -66,6 +71,7 @@ struct ResolvedResponsesCompat {
     supports_long_cache_retention: bool,
     supports_strict_mode: bool,
     supports_explicit_prompt_cache_mode: bool,
+    supports_mid_convo_effort: bool,
     session_affinity_format: String,
 }
 
@@ -82,6 +88,7 @@ fn resolve_compat(model: &Model) -> ResolvedResponsesCompat {
         supports_explicit_prompt_cache_mode: overrides
             .supports_explicit_prompt_cache_mode
             .unwrap_or(false),
+        supports_mid_convo_effort: overrides.supports_mid_convo_effort.unwrap_or(false),
         session_affinity_format: overrides.session_affinity_format.unwrap_or_else(|| {
             if model.provider == "openrouter" || model.base_url.contains("openrouter.ai") {
                 "openrouter".to_string()
@@ -90,6 +97,27 @@ fn resolve_compat(model: &Model) -> ResolvedResponsesCompat {
             }
         }),
     }
+}
+
+/// Effort to carry in `configuration_update` items, or `None` to send it as
+/// the request's `reasoning.effort` (upstream
+/// `getConfigurationUpdateEffort`).
+fn configuration_update_effort(
+    model: &Model,
+    options: &StreamOptions,
+    compat: &ResolvedResponsesCompat,
+) -> Option<String> {
+    if !compat.supports_mid_convo_effort {
+        return None;
+    }
+    let level = options.reasoning?;
+    Some(
+        model
+            .thinking_level_value(level)
+            .cloned()
+            .flatten()
+            .unwrap_or_else(|| level.as_str().to_string()),
+    )
 }
 
 /// The Responses provider; `flavor` selects OpenAI / Azure / Codex behavior.
@@ -216,7 +244,10 @@ fn convert_responses_messages(
     model: &Model,
     context: &Context,
     flavor: ResponsesFlavor,
-) -> Vec<Value> {
+    // `(current effort, baseline from transcript)` when this request carries
+    // thinking-level changes as `configuration_update` items.
+    effort_updates: Option<(&str, bool)>,
+) -> (Vec<Value>, Option<String>) {
     let compat = resolve_compat(model);
     let allowed: std::collections::HashSet<&str> = flavor
         .allowed_tool_call_providers()
@@ -254,6 +285,32 @@ fn convert_responses_messages(
     );
 
     let mut messages: Vec<Value> = Vec::new();
+
+    // `configuration_update` items (upstream #12269/#12437). The public
+    // OpenAI/Azure APIs keep a fixed request-level effort and restore every
+    // earlier reply's level, because `reasoning.effort` sits before the
+    // input; Codex pins the request to the transcript's first level and emits
+    // an item only when it changes. Either way the cached prefix survives a
+    // thinking-level switch.
+    let mut previous_effort: Option<String> = None;
+    let mut effort_baseline: Option<String> = None;
+    let baseline_from_transcript = effort_updates.is_some_and(|(_, baseline)| baseline);
+    let mut push_effort = |messages: &mut Vec<Value>, effort: &str| {
+        if baseline_from_transcript {
+            if previous_effort.as_deref() == Some(effort) {
+                return;
+            }
+            previous_effort = Some(effort.to_string());
+            if effort_baseline.is_none() {
+                effort_baseline = Some(effort.to_string());
+                return;
+            }
+        }
+        messages.push(json!({
+            "type": "configuration_update",
+            "reasoning": { "effort": effort },
+        }));
+    };
 
     if let Some(system_prompt) = &context.system_prompt {
         let role = if model.reasoning && compat.supports_developer_role {
@@ -385,6 +442,12 @@ fn convert_responses_messages(
                 if output.is_empty() {
                     continue;
                 }
+                if effort_updates.is_some()
+                    && is_same_model
+                    && let Some(level) = a.provider_thinking_level.as_deref()
+                {
+                    push_effort(&mut messages, level);
+                }
                 messages.extend(output);
             }
             Message::ToolResult(t) => {
@@ -401,7 +464,11 @@ fn convert_responses_messages(
         }
     }
 
-    messages
+    if let Some((current, _)) = effort_updates {
+        push_effort(&mut messages, current);
+    }
+
+    (messages, effort_baseline)
 }
 
 fn convert_responses_tools(
@@ -541,7 +608,15 @@ fn build_params(
     flavor: ResponsesFlavor,
 ) -> Result<Value, String> {
     let compat = resolve_compat(model);
-    let messages = convert_responses_messages(model, context, flavor);
+    let update_effort = configuration_update_effort(model, options, &compat);
+    let (messages, effort_baseline) = convert_responses_messages(
+        model,
+        context,
+        flavor,
+        update_effort
+            .as_deref()
+            .map(|effort| (effort, flavor == ResponsesFlavor::Codex)),
+    );
     let retention = resolve_cache_retention(options);
 
     let model_field = if flavor == ResponsesFlavor::Azure {
@@ -558,17 +633,23 @@ fn build_params(
     });
 
     if flavor != ResponsesFlavor::Azure {
-        if retention != CacheRetention::None {
-            if let Some(session_id) = &options.session_id {
-                params["prompt_cache_key"] = json!(session_id.chars().take(64).collect::<String>());
-            }
-        } else if compat.supports_explicit_prompt_cache_mode {
+        // `compat.promptCacheKeyMode` (#9442): `disabled` omits the field
+        // for endpoints that reject it; `auto`/`enabled` both send it while
+        // caching is active (the Responses API has no host restriction).
+        if retention != CacheRetention::None
+            && crate::provider::prompt_cache_key_mode(model) != "disabled"
+            && let Some(session_id) = &options.session_id
+        {
+            params["prompt_cache_key"] = json!(session_id.chars().take(64).collect::<String>());
+        } else if retention == CacheRetention::None && compat.supports_explicit_prompt_cache_mode {
             params["prompt_cache_options"] = json!({ "mode": "explicit" });
         }
         if retention == CacheRetention::Long && compat.supports_long_cache_retention {
             params["prompt_cache_retention"] = json!("24h");
         }
-    } else if let Some(session_id) = &options.session_id {
+    } else if crate::provider::prompt_cache_key_mode(model) != "disabled"
+        && let Some(session_id) = &options.session_id
+    {
         params["prompt_cache_key"] = json!(session_id.chars().take(64).collect::<String>());
     }
 
@@ -603,6 +684,17 @@ fn build_params(
                     .cloned()
                     .flatten()
                     .unwrap_or_else(|| level.as_str().to_string());
+                // With `configuration_update` items carrying the level, the
+                // request-level effort stays put so the cached prefix does
+                // not change: the public APIs keep `medium`, Codex pins the
+                // transcript's first level (upstream #12269, #12437).
+                let effort = match &update_effort {
+                    Some(_) if flavor == ResponsesFlavor::Codex => {
+                        effort_baseline.clone().unwrap_or(effort)
+                    }
+                    Some(_) => "medium".to_string(),
+                    None => effort,
+                };
                 params["reasoning"] = json!({ "effort": effort, "summary": "auto" });
                 params["include"] = json!(["reasoning.encrypted_content"]);
             }
@@ -866,6 +958,11 @@ async fn run(
         Ok(p) => p,
         Err(e) => fail!(output, sender, e, false),
     };
+    // Record the level this reply ran at: a later request replays it as a
+    // `configuration_update` item before this reply so the cache survives.
+    if let Some(effort) = configuration_update_effort(&model, &options, &resolve_compat(&model)) {
+        output.provider_thinking_level = Some(effort);
+    }
 
     // --- transport: Codex WebSocket (with SSE fallback) or HTTP SSE ---
     use tokio::sync::mpsc;
@@ -946,7 +1043,14 @@ async fn run(
             request.body(params.to_string())
         };
 
-        let response = match crate::api::send_with_retry(build_request, &cancel, &params).await {
+        let response = match crate::api::send_with_retry(
+            build_request,
+            &cancel,
+            &params,
+            options.on_http_response.as_ref(),
+        )
+        .await
+        {
             Ok(r) => r,
             Err(e) => {
                 let aborted = cancel.is_cancelled() || e.is_aborted();
@@ -1604,7 +1708,7 @@ mod tests {
             messages: vec![assistant_from(&m, vec![tool_call("call_abc|fc_xyz123")])],
             tools: vec![],
         };
-        let out = convert_responses_messages(&m, &context, ResponsesFlavor::OpenAi);
+        let out = convert_responses_messages(&m, &context, ResponsesFlavor::OpenAi, None).0;
         let fc = out.iter().find(|i| i["type"] == "function_call").unwrap();
         assert_eq!(fc["call_id"], "call_abc");
         assert_eq!(fc["id"], "fc_xyz123");
@@ -1623,7 +1727,7 @@ mod tests {
                 messages: vec![assistant_from(&m, vec![tool_call("call_abc|fc_xyz123")])],
                 tools: vec![],
             };
-            let out = convert_responses_messages(&m, &context, ResponsesFlavor::Azure);
+            let out = convert_responses_messages(&m, &context, ResponsesFlavor::Azure, None).0;
             let call = out
                 .iter()
                 .find(|item| item["type"] == "function_call")
@@ -1655,7 +1759,7 @@ mod tests {
             ],
             tools: vec![],
         };
-        let out = convert_responses_messages(&m, &context, ResponsesFlavor::OpenAi);
+        let out = convert_responses_messages(&m, &context, ResponsesFlavor::OpenAi, None).0;
         let fc = out.iter().find(|i| i["type"] == "function_call").unwrap();
         assert_eq!(fc["call_id"], "toolu_123");
         assert!(fc["id"].as_str().unwrap().starts_with("fc_"), "{fc}");
@@ -1681,7 +1785,7 @@ mod tests {
             )],
             tools: vec![],
         };
-        let out = convert_responses_messages(&m, &context, ResponsesFlavor::OpenAi);
+        let out = convert_responses_messages(&m, &context, ResponsesFlavor::OpenAi, None).0;
         let fc = out.iter().find(|i| i["type"] == "function_call").unwrap();
         assert_eq!(fc["call_id"], "call_abc");
         assert!(fc.get("id").is_none(), "{fc}");
@@ -1704,7 +1808,7 @@ mod tests {
             )],
             tools: vec![],
         };
-        let out = convert_responses_messages(&m, &context, ResponsesFlavor::OpenAi);
+        let out = convert_responses_messages(&m, &context, ResponsesFlavor::OpenAi, None).0;
         let msg = out.iter().find(|i| i["type"] == "message").unwrap();
         assert_eq!(msg["id"], "msg_abc");
         assert_eq!(msg["phase"], "final_answer");
@@ -1746,6 +1850,144 @@ mod tests {
         let params = build_params(&m, &context, &options, ResponsesFlavor::Azure).unwrap();
         assert_eq!(params["tool_choice"], json!("auto"));
         assert_eq!(params["tools"].as_array().unwrap().len(), 1);
+    }
+
+    fn configuration_updates(input: &Value) -> Vec<String> {
+        input
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["type"] == "configuration_update")
+            .map(|item| item["reasoning"]["effort"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    fn transcript_with_reply(m: &Model, level: &str) -> Context {
+        let mut assistant = AssistantMessage::pending(m);
+        assistant.provider_thinking_level = Some(level.to_string());
+        assistant.content.push(ContentBlock::Text {
+            text: "previous answer".to_string(),
+            text_signature: None,
+        });
+        Context {
+            messages: vec![Message::user("question"), Message::Assistant(assistant)],
+            ..Default::default()
+        }
+    }
+
+    fn mid_convo_model(provider: &str) -> Model {
+        let mut m = model("gpt-6.2-sol", provider, "openai-responses");
+        m.compat = Some(json!({ "supportsMidConvoEffort": true }));
+        m
+    }
+
+    /// Upstream #12437: the Codex backend pins the request to the transcript's
+    /// first level and sends an update only when the level changes, so a
+    /// switch keeps the prompt cache and the WebSocket continuation.
+    #[test]
+    fn codex_pins_the_request_effort_and_updates_only_on_change() {
+        let m = mid_convo_model("openai-codex");
+        let context = transcript_with_reply(&m, "high");
+
+        // Same level: no update item, effort stays at the transcript's.
+        let params = build_params(
+            &m,
+            &context,
+            &StreamOptions {
+                reasoning: Some(crate::types::ThinkingLevel::High),
+                ..Default::default()
+            },
+            ResponsesFlavor::Codex,
+        )
+        .unwrap();
+        assert_eq!(params["reasoning"]["effort"], json!("high"));
+        assert!(configuration_updates(&params["input"]).is_empty());
+
+        // Lowered level: the request keeps `high`, one update goes at the end.
+        let params = build_params(
+            &m,
+            &context,
+            &StreamOptions {
+                reasoning: Some(crate::types::ThinkingLevel::Low),
+                ..Default::default()
+            },
+            ResponsesFlavor::Codex,
+        )
+        .unwrap();
+        assert_eq!(params["reasoning"]["effort"], json!("high"));
+        assert_eq!(configuration_updates(&params["input"]), vec!["low"]);
+    }
+
+    /// Upstream #12269: the public OpenAI/Azure APIs keep a fixed `medium`
+    /// request effort and restore every earlier reply's level with an item
+    /// before it, so only the changed tail is new.
+    #[test]
+    fn public_responses_keep_medium_and_restore_each_reply() {
+        let m = mid_convo_model("openai");
+        let context = transcript_with_reply(&m, "high");
+        let params = build_params(
+            &m,
+            &context,
+            &StreamOptions {
+                reasoning: Some(crate::types::ThinkingLevel::Low),
+                ..Default::default()
+            },
+            ResponsesFlavor::OpenAi,
+        )
+        .unwrap();
+        assert_eq!(params["reasoning"]["effort"], json!("medium"));
+        assert_eq!(
+            configuration_updates(&params["input"]),
+            vec!["high", "low"],
+            "one item before the earlier reply, one for this request"
+        );
+
+        // Without the compat flag the request effort follows the level.
+        let plain = model("gpt-6.2-sol", "openai", "openai-responses");
+        let params = build_params(
+            &plain,
+            &context,
+            &StreamOptions {
+                reasoning: Some(crate::types::ThinkingLevel::Low),
+                ..Default::default()
+            },
+            ResponsesFlavor::OpenAi,
+        )
+        .unwrap();
+        assert_eq!(params["reasoning"]["effort"], json!("low"));
+        assert!(configuration_updates(&params["input"]).is_empty());
+    }
+
+    /// `compat.promptCacheKeyMode` (#9442): `disabled` omits the key on both
+    /// the OpenAI and Azure paths; the default keeps sending it while caching
+    /// is active.
+    #[test]
+    fn prompt_cache_key_mode_disabled_omits_the_field() {
+        for (provider, api, flavor) in [
+            ("openai", "openai-responses", ResponsesFlavor::OpenAi),
+            ("azure", "azure-openai-responses", ResponsesFlavor::Azure),
+        ] {
+            let mut m = model("m", provider, api);
+            m.compat = Some(json!({ "promptCacheKeyMode": "disabled" }));
+            let options = StreamOptions {
+                session_id: Some("sess-1".to_string()),
+                ..Default::default()
+            };
+            let params = build_params(&m, &Context::default(), &options, flavor).unwrap();
+            assert!(
+                params.get("prompt_cache_key").is_none(),
+                "{provider} must omit prompt_cache_key"
+            );
+        }
+
+        let m = model("m", "openai", "openai-responses");
+        let options = StreamOptions {
+            session_id: Some("sess-1".to_string()),
+            ..Default::default()
+        };
+        let params =
+            build_params(&m, &Context::default(), &options, ResponsesFlavor::OpenAi).unwrap();
+        assert_eq!(params["prompt_cache_key"], json!("sess-1"));
     }
 
     /// Codex URL resolution mirrors TS `resolveCodexUrl`: the Responses
