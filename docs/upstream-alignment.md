@@ -12,7 +12,7 @@ upstream sync.
 | --- | --- |
 | Upstream repo | `/data/github/pi` (origin: earendil-works/pi) |
 | Aligned-to commit | `10d1ad621f9dc4b6c441221f14057a770d1d0fa2` (2026-09-21, `feat: add transactional replicated state`) |
-| Reviewed-through commit | `356d346e48a8c88f59e92981b20ffe30245cc39f` (2026-11-28, `feat(mcp,coding-agent): support the stateless MCP protocol 2026-07-28`) |
+| Reviewed-through commit | `57310f8ce8c74b65ce93af5e6825fcb4ad60c52a` (2026-11-29, `feat(mcp): hooks for MCP extensions on the stateless revision`) |
 | Alignment date | 2026-09-21 |
 | Tack version | v1.0.22+ (unreleased) |
 | Scope decision | Code Mode is **not** developed (2026-11-28); see the 2026-11-28 triage |
@@ -164,7 +164,7 @@ Implemented from the two candidate tables above, with regression tests.
 | `#12321` | Google strict tool sampling: `compat.supportsStrictMode` overrides the Gemini-version detection, Gemini 3+ (prefixed ids included) gets strict schemas and `functionCallingConfig.mode = "VALIDATED"`. |
 | `12269` + `12361` + `12437` + `a588a7bc4` | `compat.supportsMidConvoEffort` for Responses/Codex: level changes travel as `configuration_update` items, the reply records `providerThinkingLevel`, Codex pins the transcript's first effort and the public APIs keep `medium`. Tests cover both baselines. |
 | `ede8bdca0` + `#12418` | Copilot `reasoning_opaque` is captured in the completions stream and replayed next to `reasoning_text`; `reasoning_details` win when both arrive. SSE fixture tests cover storage, replay and precedence. |
-| `356d346e4` | MCP `protocol` in `mcp.json`: `auto` keeps `initialize` and retries `server/discover` only for an unsupported-version/method-not-found rejection; `2026-07-28` is stateless-only; legacy SSE stays on `initialize`. rmcp 3.9 supplies the lifecycle (`ClientLifecycleMode`), so this is wiring plus config; the retry classification and protocol parsing are unit-tested. |
+| `356d346e4` | MCP `protocol` in `mcp.json`: `auto` keeps `initialize` and retries `server/discover` only on a rejected handshake; `2026-07-28` is stateless-only; legacy SSE stays on `initialize`. rmcp 3.9 supplies the lifecycle (`ClientLifecycleMode`), so this is wiring plus config. **Superseded:** upstream reverted `356d346e4` ("not meant to ship") and re-landed a reworked version (`981a5ee96`); the differences are closed by the eleventh landing below. |
 | `#12206` + `#12434` | Retry table: Cloudflare 525 and "request rate increased too quickly". |
 
 **Not covered by this landing:** the Anthropic-side mid-conversation features
@@ -176,22 +176,33 @@ Also open: prompt cache warming / `promptCache` lifetimes, `pi-image` /
 `pi-decision`, and an end-to-end check of MCP servers that echo numeric request
 ids as strings (rmcp matches those itself).
 
+### Eleventh alignment landing (unreleased)
+
+| Upstream commit / source | Tack landing |
+| --- | --- |
+| `981a5ee96` (reworked stateless MCP) + `d9ebb4125` (revert) | The `auto` lifecycle now retries `server/discover` on any *initialize rejection* — any JSON-RPC error, or a 4xx answer (401/403, 5xx, timeouts and socket failures are not retried) — matching upstream's `initializeRejection`. The retry is bounded to 10 s and, when it fails too, the report names both causes. A Streamable-HTTP fixture covers JSON-RPC-error, plain-text-4xx and plain-500 answers, asserting the request order (`initialize` → `server/discover` → `tools/list`) and that a 500 is not retried. rmcp 3.9 already implements the revision's surface (`input_required` rounds, `Mcp-*` headers with `x-mcp-header` validation, `logLevel`, `subscriptions/listen`, discover-as-ping), so no protocol code is duplicated. Upstream's `57310f8ce` (extension result hooks for the files extension) does not apply to tack. |
+| `d87e3273f` | GNU screen drops 24-bit color unless its `truecolor` option is on, which an inherited `COLORTERM` cannot tell: `true_color` now falls back to 256 colors when `TERM` starts with `screen`, except the `screen-*-direct` build. |
+| `be2744d95` + `12548` (Kitty clear) | A destructive full redraw (`2J`/`3J`, e.g. a window resize) now drops the Kitty upload cache, so the next frame re-transmits the pixel data instead of repeating a placement whose image ED3 already dropped. Non-destructive re-anchoring still uses the cheap delete + placement. |
+| `27157503e` | The follow-up key confirms an open autocomplete first: a command-name completion is applied and queued (trimmed), a path/plugin completion is only inserted and the key is consumed. Covered by a TUI test that also exercises the second press. |
+
 ### Consolidated backlog
 
 Everything still open from both triages, Code Mode excluded. Sizes use the
 S/M/L/XL scale; the order is the recommended delivery order.
 
-1. **Small correctness batch — landed** except: MCP string request ids
-   verification, Kitty id/regular-mode handling, follow-up autocomplete and key
-   hints, and the WSL/Ctrl+Break/Git Bash trio.
+1. **Small correctness batch — landed**, including Kitty clear/upload-cache and
+   follow-up autocomplete (eleventh landing). Still open: MCP string request ids
+   verification, Kitty id range on Konsole, and the WSL/Ctrl+Break/Git Bash
+   trio.
 2. **Provider cache batch — Responses/Codex landed** (`configuration_update`,
    effort pinning, Copilot strict semantics and `reasoning_opaque`); still open:
    Copilot Claude cache preservation (needs the Anthropic mid-conversation
    project), per-notice settings and reasoning-drop diagnostics.
 3. **Catalog and protocol migrations — landed** (v1.7.0 data plus the
    `meta` provider and provider defaults).
-4. **MCP `2026-07-28` stateless revision — landed** (`protocol` config; auto
-   retry only on a revision rejection).
+4. **MCP `2026-07-28` stateless revision — landed and re-aligned** with the
+   reworked upstream commit (`protocol` config; `auto` retries on any
+   initialize rejection, bounded to 10 s, fixture-tested).
 5. **Prompt cache warming (L)**, then **Anthropic message threads (L)**.
 6. **Terminal integration (M each).** Program Resume (OSC 7577) and Program
    Status (OSC 7501) with extension `blockedKind`.

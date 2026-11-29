@@ -11,7 +11,7 @@
 | --- | --- |
 | 上游仓库 | `/data/github/pi`（origin: earendil-works/pi） |
 | 对齐到的 commit | `10d1ad621f9dc4b6c441221f14057a770d1d0fa2`（2026-09-21，`feat: add transactional replicated state`） |
-| 已审阅到的 commit | `356d346e48a8c88f59e92981b20ffe30245cc39f`（2026-11-28，`feat(mcp,coding-agent): support the stateless MCP protocol 2026-07-28`） |
+| 已审阅到的 commit | `57310f8ce8c74b65ce93af5e6825fcb4ad60c52a`（2026-11-29，`feat(mcp): hooks for MCP extensions on the stateless revision`） |
 | 对齐日期 | 2026-09-21 |
 | Tack 版本 | v1.0.22+（未发布） |
 | 范围决策 | 不开发 Code Mode（2026-11-28）；见 2026-11-28 预审 |
@@ -151,7 +151,7 @@ Tack 不开发 Code Mode。这撤销 2026-11-22 批次中的「非持久 Code Mo
 | `#12321` | Google strict 工具采样：`compat.supportsStrictMode` 覆盖 Gemini 版本探测；Gemini 3+（含带前缀 id）发 strict schema 且 `functionCallingConfig.mode = "VALIDATED"`。 |
 | `12269` + `12361` + `12437` + `a588a7bc4` | Responses/Codex 的 `compat.supportsMidConvoEffort`：等级变化以 `configuration_update` item 传递，回复记录 `providerThinkingLevel`；Codex 固定 transcript 中最早的 effort，公开 API 固定 `medium`。两种基线都有测试。 |
 | `ede8bdca0` + `#12418` | Copilot `reasoning_opaque` 在 completions 流中捕获，并与 `reasoning_text` 一起回放；两者同时到达时 `reasoning_details` 优先。SSE fixture 测试覆盖存储、回放与优先级。 |
-| `356d346e4` | `mcp.json` 支持 `protocol`：`auto` 保持 `initialize`，仅在遇到不支持的版本/方法缺失时用 `server/discover` 重试；`2026-07-28` 只用无状态修订版；旧式 SSE 保持 `initialize`。rmcp 3.9 已提供生命周期（`ClientLifecycleMode`），本次是接线 + 配置；重试分类与协议解析有单元测试。 |
+| `356d346e4` | `mcp.json` 支持 `protocol`：`auto` 保持 `initialize`，仅在握手被拒时用 `server/discover` 重试；`2026-07-28` 只用无状态修订版；旧式 SSE 保持 `initialize`。rmcp 3.9 已提供生命周期（`ClientLifecycleMode`），本次是接线 + 配置。**已被取代：** 上游撤回了 `356d346e4`（"not meant to ship"）并用重写版 `981a5ee96` 重新落地；差异由下方第十一批补齐。 |
 | `#12206` + `#12434` | 重试表补充 Cloudflare 525 与 "request rate increased too quickly"。 |
 
 **本批未覆盖：** Anthropic 侧的中途特性（`supportsMidConvoEffort` 的逐消息
@@ -161,19 +161,28 @@ beta）。Copilot Claude 模型已带这些目录标记，但在该项目落地�
 `promptCache` 生命周期、`pi-image` / `pi-decision`，以及把数字 request id 以字符串
 回显的 MCP server 的端到端验证（rmcp 自行匹配）。
 
+### 第十一批对齐落地（未发布）
+
+| 上游 commit / 来源 | Tack 落地 |
+| --- | --- |
+| `981a5ee96`（重写版无状态 MCP）+ `d9ebb4125`（撤回） | `auto` 生命周期改为对**任何 initialize 拒绝**重试 `server/discover`——任意 JSON-RPC 错误，或 4xx 应答（401/403、5xx、超时与 socket 失败不重试），对齐上游 `initializeRejection`。重试限时 10 秒；两者都失败时报告同时给出两个原因。新增 Streamable HTTP fixture，覆盖 JSON-RPC 错误、纯文本 4xx、纯文本 500 三种应答，断言请求顺序（`initialize` → `server/discover` → `tools/list`）以及 500 不重试。无状态修订版本身的特性（`input_required` 多轮、带 `x-mcp-header` 校验的 `Mcp-*` 头、`logLevel`、`subscriptions/listen`、以 discover 作 ping）rmcp 3.9 已实现，不重复造。上游 `57310f8ce`（files 扩展的结果 hook）对 tack 不适用。 |
+| `d87e3273f` | GNU screen 未开启 `truecolor` 时不转发 24-bit 色，而继承的 `COLORTERM` 无法判断：`TERM` 以 `screen` 开头时回退 256 色，`screen-*-direct` 除外。 |
+| `be2744d95` + `12548`（Kitty 清屏） | 破坏性全量重绘（`2J`/`3J`，如窗口 resize）现在会清空 Kitty 上传缓存，下一帧重新发送像素数据，而不是重复一个图片已被 ED3 丢弃的 placement。非破坏性 re-anchor 仍用 delete + placement 的廉价路径。 |
+| `27157503e` | follow-up 键先确认已打开的 autocomplete：命令名补全被应用并以去尾空白的形式入队，路径/插件补全只插入、按键被消费。TUI 测试覆盖两次按键的行为。 |
+
 ### 合并待办
 
 两次预审仍未完成的全部条目，不含 Code Mode。成本沿用 S/M/L/XL，顺序即建议交付
 顺序。
 
-1. **小修复批次——已落地**，剩余：MCP 字符串 request id 验证、Kitty id 与
-   regular 模式、follow-up autocomplete 与快捷键提示、WSL/Ctrl+Break/Git Bash 三项。
+1. **小修复批次——已落地**，含 Kitty 清屏/上传缓存与 follow-up autocomplete（第十一批）。
+   剩余：MCP 字符串 request id 验证、Konsole 的 Kitty id 范围、WSL/Ctrl+Break/Git Bash 三项。
 2. **Provider 缓存批次——Responses/Codex 已落地**（`configuration_update`、effort
    固定、Copilot strict 语义与 `reasoning_opaque`）；仍开放：Copilot Claude 保留缓存
    （依赖 Anthropic 中途特性项目）、逐 notice 设置与 reasoning-drop 诊断。
 3. **目录与协议迁移——已落地**（v1.7.0 数据 + `meta` provider + provider 默认值）。
-4. **MCP `2026-07-28` 无状态修订版——已落地**（`protocol` 配置；仅在修订版被拒时
-   自动重试）。
+4. **MCP `2026-07-28` 无状态修订版——已落地并按重写版重新对齐**（`protocol` 配置；
+   `auto` 对任何 initialize 拒绝重试，限时 10 秒，fixture 覆盖）。
 5. **Prompt cache warming（L）**，随后 **Anthropic message threads（L）**。
 6. **终端集成（各 M）。** Program Resume（OSC 7577）与 Program Status（OSC 7501，
    含扩展 `blockedKind`）。
