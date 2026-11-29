@@ -129,6 +129,26 @@ fn assistant_tool_call(id: &str, name: &str, args: Value) -> AssistantMessage {
     m
 }
 
+/// Text a client renders for a tool call update (what the user sees in a
+/// card's output area).
+fn tool_update_text(update: &agent_client_protocol::ToolCallUpdate) -> Option<String> {
+    let text = update
+        .fields
+        .content
+        .as_ref()?
+        .iter()
+        .filter_map(|c| match c {
+            agent_client_protocol::ToolCallContent::Content(content) => match &content.content {
+                ContentBlock::Text(t) => Some(t.text.clone()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some(text)
+}
+
 // ---------------------------------------------------------------------------
 // Recording test client
 // ---------------------------------------------------------------------------
@@ -392,8 +412,13 @@ acp_test!(tool_call_with_permission_flow, async {
         matches!(u, agent_client_protocol::SessionUpdate::ToolCallUpdate(u)
             if u.fields.status == Some(agent_client_protocol::ToolCallStatus::Completed))
     });
+    let saw_output = updates.updates.iter().any(|u| {
+        matches!(u, agent_client_protocol::SessionUpdate::ToolCallUpdate(u)
+            if !tool_update_text(u).unwrap_or_default().is_empty())
+    });
     assert!(saw_tool_call);
     assert!(saw_completed);
+    assert!(saw_output, "completed tool calls must carry their output");
     drop(updates);
 
     // Session file persisted with the tool result (under the test agent dir).
@@ -564,8 +589,13 @@ acp_test!(cancel_returns_cancelled, async {
 // ---------------------------------------------------------------------------
 
 acp_test!(load_session_replays_history, async {
-    // Session 1: run a prompt so the session file has content.
-    let h = harness(vec![assistant_text("replayed answer")]).await;
+    // Session 1: run a tool call and a prompt so the session file has both a
+    // tool result and assistant text.
+    let h = harness(vec![
+        assistant_tool_call("t1", "write", json!({"path": "hello.txt", "content": "hi"})),
+        assistant_text("replayed answer"),
+    ])
+    .await;
     h.client_conn
         .initialize(InitializeRequest::new(ProtocolVersion::V1))
         .await
@@ -604,7 +634,14 @@ acp_test!(load_session_replays_history, async {
             matches!(u, agent_client_protocol::SessionUpdate::AgentMessageChunk(c)
                 if matches!(&c.content, ContentBlock::Text(t) if t.text.contains("replayed answer")))
         });
-        saw_user && saw_agent
+        // Tool results must replay their output too: clients that resume a
+        // session from the agent (Zed, JetBrains) render a content-less
+        // update as an empty, non-expandable card.
+        let saw_tool_output = updates.iter().any(|u| {
+            matches!(u, agent_client_protocol::SessionUpdate::ToolCallUpdate(tc)
+                if tool_update_text(tc).is_some_and(|t| t.contains("hello.txt")))
+        });
+        saw_user && saw_agent && saw_tool_output
     })
     .await;
     let updates = h.client.state.lock().unwrap();

@@ -915,8 +915,9 @@ impl Agent for TackAcpAgent {
         };
 
         // Replay the visible transcript as session/update notifications.
-        // Tool outputs are skipped (known client-perf pitfall); text is
-        // replayed as single chunks.
+        // Text is replayed as single chunks; tool results carry a budgeted
+        // head+tail window of their output so resumed sessions still show
+        // what each command printed.
         let replay: Vec<SessionUpdate> = {
             let session = state.session.lock().await;
             let messages = session.build_session_context().messages;

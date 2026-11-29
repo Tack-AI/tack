@@ -45,6 +45,12 @@ notice can parse entries (same convention as TS pi).
 
 ### Fixed
 
+- **ACP session replay carries tool output**: `session/load` re-sent tool
+  calls as completed-but-empty cards, so clients that resume a session from
+  the agent (Zed, JetBrains AI Chat) showed every bash/read/write result as a
+  blank card that could not even be expanded. Replay now attaches each
+  result's output — fenced like live output, and capped at 8 KiB (head+tail)
+  per result so one resume does not ship a whole session's shell history.
 - **MCP stateless fallback matches the reworked upstream revision**: `auto`
   now retries `server/discover` for any rejected `initialize` — any JSON-RPC
   error or a 4xx answer (401/403, 5xx, timeouts and socket failures are not

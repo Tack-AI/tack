@@ -41,9 +41,8 @@ fn text_chunk(text: impl Into<String>) -> ContentChunk {
     ContentChunk::new(ContentBlock::Text(TextContent::new(text.into())))
 }
 
-fn result_text(result: &tack_agent_core::AgentToolResult) -> String {
-    result
-        .content
+fn blocks_text(blocks: &[tack_ai::InputContentBlock]) -> String {
+    blocks
         .iter()
         .map(|b| match b {
             tack_ai::InputContentBlock::Text { text, .. } => text.as_str(),
@@ -51,6 +50,10 @@ fn result_text(result: &tack_agent_core::AgentToolResult) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn result_text(result: &tack_agent_core::AgentToolResult) -> String {
+    blocks_text(&result.content)
 }
 
 /// Wrap tool output in a fenced code block before it reaches the client.
@@ -171,9 +174,52 @@ pub fn stop_reason_for(
     }
 }
 
+/// Per-result byte budget for `session/load` replay.
+///
+/// Replay re-sends the visible transcript in one burst, and a long session
+/// holds hundreds of tool results (bash alone keeps up to 2000 lines each).
+/// Clients show only the first screenful of a card until the user expands
+/// it, so shipping every byte is waste — but sending none at all is worse:
+/// clients that resume a session from the agent (Zed, JetBrains) show every
+/// tool call as an empty card and cannot even expand it, making a finished
+/// session look like every command failed silently.
+const REPLAY_TOOL_OUTPUT_BUDGET: usize = 8 * 1024;
+
+fn floor_boundary(text: &str, mut idx: usize) -> usize {
+    while !text.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn ceil_boundary(text: &str, mut idx: usize) -> usize {
+    while idx < text.len() && !text.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
+}
+
+/// Clip `text` to [`REPLAY_TOOL_OUTPUT_BUDGET`], keeping a head and a tail
+/// window: the head holds prompt echoes and early matches, the tail holds
+/// errors and the tool's own truncation/exit-status suffix.
+fn clip_for_replay(text: &str) -> String {
+    if text.len() <= REPLAY_TOOL_OUTPUT_BUDGET {
+        return text.to_string();
+    }
+    let half = REPLAY_TOOL_OUTPUT_BUDGET / 2;
+    let head_end = floor_boundary(text, half);
+    let tail_start = ceil_boundary(text, text.len() - half).max(head_end);
+    format!(
+        "{}\n\n… [session replay: {} bytes omitted]\n\n{}",
+        &text[..head_end],
+        tail_start - head_end,
+        &text[tail_start..],
+    )
+}
+
 /// Build replay updates for `session/load` from persisted messages: user and
-/// assistant text/thinking as single chunks; tool calls as completed cards
-/// (outputs skipped to keep replay cheap).
+/// assistant text/thinking as single chunks; tool calls as cards and their
+/// results as completed/failed updates carrying the (budgeted) output.
 pub fn replay_updates_for_messages(
     messages: &[tack_agent_core::AgentMessage],
 ) -> Vec<SessionUpdate> {
@@ -229,14 +275,24 @@ pub fn replay_updates_for_messages(
                 }
             }
             AgentMessage::ToolResult(t) => {
-                // Mark the call completed; skip output (replay perf).
+                // Complete the card and attach what the tool printed: without
+                // it, a resumed session shows every tool call as an empty,
+                // non-expandable card (Zed/JetBrains render nothing for a
+                // result whose content is absent).
+                let text = clip_for_replay(&blocks_text(&t.content));
+                let mut fields = ToolCallUpdateFields::new().status(if t.is_error {
+                    ToolCallStatus::Failed
+                } else {
+                    ToolCallStatus::Completed
+                });
+                if !text.is_empty() {
+                    fields = fields.content(vec![ToolCallContent::from(ContentBlock::Text(
+                        TextContent::new(fenced_output(&text)),
+                    ))]);
+                }
                 updates.push(SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
                     t.tool_call_id.clone(),
-                    ToolCallUpdateFields::new().status(if t.is_error {
-                        ToolCallStatus::Failed
-                    } else {
-                        ToolCallStatus::Completed
-                    }),
+                    fields,
                 )));
             }
             _ => {}
@@ -298,5 +354,84 @@ mod tests {
             panic!("expected a text block");
         };
         assert!(text.text.starts_with("```\n"));
+    }
+
+    fn tool_result(id: &str, text: &str, is_error: bool) -> tack_agent_core::AgentMessage {
+        tack_agent_core::AgentMessage::ToolResult(tack_ai::ToolResultMessage {
+            tool_call_id: id.into(),
+            tool_name: "bash".into(),
+            content: vec![tack_ai::InputContentBlock::text(text)],
+            details: None,
+            usage: None,
+            is_error,
+            timestamp: 0,
+        })
+    }
+
+    /// Resumed sessions (Zed/JetBrains call `session/load`) must show what a
+    /// command printed; an update with no content renders as an empty card
+    /// that the user cannot even expand.
+    #[test]
+    fn replay_includes_tool_output() {
+        let updates = replay_updates_for_messages(&[tool_result("t1", "hi\n---\nbye", false)]);
+        let SessionUpdate::ToolCallUpdate(update) = &updates[0] else {
+            panic!("expected a tool call update");
+        };
+        assert_eq!(update.fields.status, Some(ToolCallStatus::Completed));
+        let Some(ToolCallContent::Content(content)) =
+            update.fields.content.as_ref().and_then(|c| c.first())
+        else {
+            panic!("expected text content");
+        };
+        let ContentBlock::Text(text) = &content.content else {
+            panic!("expected a text block");
+        };
+        // Fenced so Markdown-rendering clients keep the payload verbatim.
+        assert_eq!(text.text, "```\nhi\n---\nbye\n```");
+    }
+
+    #[test]
+    fn replay_marks_failed_results() {
+        let updates = replay_updates_for_messages(&[tool_result("t1", "boom", true)]);
+        let SessionUpdate::ToolCallUpdate(update) = &updates[0] else {
+            panic!("expected a tool call update");
+        };
+        assert_eq!(update.fields.status, Some(ToolCallStatus::Failed));
+        assert!(update.fields.content.is_some());
+    }
+
+    #[test]
+    fn replay_budgets_huge_output_head_and_tail() {
+        let body = format!("FIRST {}", "x".repeat(REPLAY_TOOL_OUTPUT_BUDGET * 2));
+        let body = format!("{body} LAST");
+        let updates = replay_updates_for_messages(&[tool_result("t1", &body, false)]);
+        let SessionUpdate::ToolCallUpdate(update) = &updates[0] else {
+            panic!("expected a tool call update");
+        };
+        let Some(ToolCallContent::Content(content)) =
+            update.fields.content.as_ref().and_then(|c| c.first())
+        else {
+            panic!("expected text content");
+        };
+        let ContentBlock::Text(text) = &content.content else {
+            panic!("expected a text block");
+        };
+        assert!(text.text.contains("FIRST"));
+        assert!(text.text.contains("LAST"));
+        assert!(text.text.contains("bytes omitted"));
+        assert!(
+            text.text.len() < body.len(),
+            "replay must not ship the whole result"
+        );
+    }
+
+    #[test]
+    fn replay_clip_respects_char_boundaries() {
+        // Multi-byte chars straddling the budget must not be split (a split
+        // would panic on slicing, not just mojibake).
+        let text = "漢".repeat(REPLAY_TOOL_OUTPUT_BUDGET);
+        let clipped = clip_for_replay(&text);
+        assert!(clipped.contains("bytes omitted"));
+        assert!(clipped.chars().count() < text.chars().count());
     }
 }
