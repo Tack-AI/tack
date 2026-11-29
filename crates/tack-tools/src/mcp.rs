@@ -1158,6 +1158,12 @@ enum EstablishError {
     /// Boxed: `ClientInitializeError` is ~390 bytes and would otherwise make
     /// every `Result` in the connect path large.
     Init(Box<rmcp::service::ClientInitializeError>, &'static str),
+    /// `auto` mode: `initialize` was rejected and the stateless retry failed
+    /// too. Both causes are kept so the report names the original rejection.
+    Rejected {
+        init: Box<EstablishError>,
+        discover: Box<EstablishError>,
+    },
 }
 
 impl std::fmt::Display for EstablishError {
@@ -1165,27 +1171,74 @@ impl std::fmt::Display for EstablishError {
         match self {
             EstablishError::Setup(message) => f.write_str(message),
             EstablishError::Init(error, transport) => write!(f, "{error} ({transport})"),
+            EstablishError::Rejected { init, discover } => write!(
+                f,
+                "initialize was rejected ({init}); the server/discover retry failed: {discover}"
+            ),
         }
     }
 }
 
-/// Does this initialize failure mean the server only speaks the stateless
-/// 2026-07-28 revision? Upstream `isStatelessRevisionError`: an unsupported
-/// protocol version or a missing `initialize` method.
-fn is_stateless_revision_error(error: &EstablishError) -> bool {
+/// Is this `initialize` failure a server's *rejection of the handshake*
+/// rather than a transport, auth, or cancellation failure? Only a rejection
+/// makes `server/discover` worth trying (upstream `initializeRejection`):
+/// a stateless-only server answers a JSON-RPC error, over HTTP with a 4xx
+/// and an error body. Anything that never reached an answer (timeouts,
+/// refused connections, 401/403) must not be retried.
+fn is_initialize_rejection(error: &EstablishError) -> bool {
     let EstablishError::Init(error, _) = error else {
         return false;
     };
     match error.as_ref() {
         rmcp::service::ClientInitializeError::NoCompatibleProtocolVersion { .. } => true,
-        rmcp::service::ClientInitializeError::JsonRpcError(data) => matches!(
-            data.code,
-            rmcp::model::ErrorCode::UNSUPPORTED_PROTOCOL_VERSION
-                | rmcp::model::ErrorCode::METHOD_NOT_FOUND
-        ),
+        rmcp::service::ClientInitializeError::JsonRpcError(_) => true,
+        rmcp::service::ClientInitializeError::TransportError { error, .. } => {
+            http_rejection_status(error).is_some()
+        }
         _ => false,
     }
 }
+
+/// The HTTP status of a transport error that came from a *rejected request*
+/// (a 4xx answer), or `None` when the error is a connection/transport
+/// failure. rmcp keeps the status in the error chain; auth failures are
+/// excluded because a retry cannot pass them.
+fn http_rejection_status(error: &rmcp::transport::DynamicTransportError) -> Option<u16> {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(current) = source {
+        if let Some(status) = rejection_status_from_text(&current.to_string()) {
+            return Some(status);
+        }
+        source = current.source();
+    }
+    None
+}
+
+/// First `HTTP <status>` in `text` that is a non-auth 4xx answer. rmcp
+/// formats a rejected request as `HTTP 400` (and embeds it in the
+/// surrounding transport error), so the text is the status carrier.
+fn rejection_status_from_text(text: &str) -> Option<u16> {
+    let mut rest = text;
+    while let Some(index) = rest.find("HTTP ") {
+        let after = &rest[index + "HTTP ".len()..];
+        let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
+        if let Ok(status) = digits.parse::<u16>() {
+            let is_rejection = (400..500).contains(&status) && !matches!(status, 401 | 403);
+            // A later occurrence may still be the status when the first one
+            // was e.g. "HTTP 2" from "HTTP/2" (no space, so it cannot match).
+            if is_rejection {
+                return Some(status);
+            }
+        }
+        rest = after;
+    }
+    None
+}
+
+/// Upstream bounds the discover probe after a rejection: the server already
+/// answered `initialize`, so a stateless one answers quickly, while a legacy
+/// server that ignores `server/discover` must not hold up the error.
+const DISCOVER_AFTER_INITIALIZE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The stateless revision's lifecycle: `server/discover`, no `initialize`.
 fn stateless_lifecycle() -> rmcp::service::ClientLifecycleMode {
@@ -1307,12 +1360,30 @@ async fn connect_spec_transport(
         McpProtocol::Stateless => establish_once(spec, &handler, stateless_lifecycle()).await,
         McpProtocol::Auto => match establish_once(spec, &handler, legacy).await {
             Ok(service) => Ok(service),
-            Err(error) if stateless_capable && is_stateless_revision_error(&error) => {
+            Err(init) if stateless_capable && is_initialize_rejection(&init) => {
                 tracing::info!(
                     server = %spec.name,
                     "MCP server rejected the legacy initialize handshake; retrying with the stateless 2026-07-28 revision"
                 );
-                establish_once(spec, &handler, stateless_lifecycle()).await
+                match tokio::time::timeout(
+                    DISCOVER_AFTER_INITIALIZE_TIMEOUT,
+                    establish_once(spec, &handler, stateless_lifecycle()),
+                )
+                .await
+                {
+                    Ok(Ok(service)) => Ok(service),
+                    Ok(Err(discover)) => Err(EstablishError::Rejected {
+                        init: Box::new(init),
+                        discover: Box::new(discover),
+                    }),
+                    Err(_) => Err(EstablishError::Rejected {
+                        init: Box::new(init),
+                        discover: Box::new(EstablishError::Setup(format!(
+                            "server/discover did not answer within {}s",
+                            DISCOVER_AFTER_INITIALIZE_TIMEOUT.as_secs()
+                        ))),
+                    }),
+                }
             }
             Err(error) => Err(error),
         },
@@ -1323,6 +1394,9 @@ async fn connect_spec_transport(
                 "MCP initialize failed for {} ({}): {e}",
                 spec.name, transport
             )
+        }
+        EstablishError::Rejected { .. } => {
+            format!("MCP initialize failed for {}: {e}", spec.name)
         }
         EstablishError::Setup(message) => {
             format!("MCP initialize failed for {}: {message}", spec.name)
@@ -2386,7 +2460,10 @@ pub fn plugin_capabilities(conn: &Arc<McpConnection>) -> Vec<McpPluginTool> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::sanitize_tool_name;
-    use crate::mcp::{EstablishError, McpProtocol, McpServerSpec, is_stateless_revision_error};
+    use crate::mcp::{
+        EstablishError, McpProtocol, McpServerSpec, is_initialize_rejection,
+        rejection_status_from_text,
+    };
 
     /// `protocol` accepts the upstream values; everything else is rejected so
     /// the config layer can warn instead of silently connecting differently.
@@ -2412,10 +2489,11 @@ mod tests {
         assert_eq!(spec.protocol, McpProtocol::Stateless);
     }
 
-    /// Upstream `isStatelessRevisionError`: only an unsupported protocol
-    /// version or a missing `initialize` method triggers the stateless retry.
+    /// Upstream `initializeRejection`: any JSON-RPC answer to `initialize`
+    /// (or an unsupported-version negotiation) is a rejection worth retrying
+    /// with `server/discover`. A setup failure is not.
     #[test]
-    fn stateless_retry_is_limited_to_revision_rejections() {
+    fn initialize_rejection_classification() {
         use rmcp::model::{ErrorCode, ErrorData};
         let json_error = |code| {
             EstablishError::Init(
@@ -2429,18 +2507,52 @@ mod tests {
                 "stdio",
             )
         };
-        assert!(is_stateless_revision_error(&json_error(
+        // Known stateless-only codes and arbitrary JSON-RPC rejections.
+        assert!(is_initialize_rejection(&json_error(
             ErrorCode::UNSUPPORTED_PROTOCOL_VERSION
         )));
-        assert!(is_stateless_revision_error(&json_error(
+        assert!(is_initialize_rejection(&json_error(
             ErrorCode::METHOD_NOT_FOUND
         )));
-        assert!(!is_stateless_revision_error(&json_error(
+        assert!(is_initialize_rejection(&json_error(
             ErrorCode::INVALID_REQUEST
         )));
-        assert!(!is_stateless_revision_error(&EstablishError::Setup(
+        assert!(is_initialize_rejection(&EstablishError::Init(
+            Box::new(
+                rmcp::service::ClientInitializeError::NoCompatibleProtocolVersion {
+                    client_supported: vec![],
+                    server_supported: vec![],
+                }
+            ),
+            "stdio",
+        )));
+        assert!(!is_initialize_rejection(&EstablishError::Setup(
             "spawn failed".to_string()
         )));
+    }
+
+    /// Only a 4xx answer counts as a rejection: a refused connection, a
+    /// timeout, a 5xx, or an auth failure must not trigger the stateless
+    /// retry (upstream retries on "a JSON-RPC error, or HTTP 400 only").
+    #[test]
+    fn http_rejection_status_is_limited_to_4xx_non_auth() {
+        assert_eq!(rejection_status_from_text("HTTP 400"), Some(400));
+        assert_eq!(
+            rejection_status_from_text("Send message error HTTP 400, when send initialize"),
+            Some(400)
+        );
+        assert_eq!(
+            rejection_status_from_text("HTTP 422 Unprocessable"),
+            Some(422)
+        );
+        assert_eq!(rejection_status_from_text("HTTP 401 Unauthorized"), None);
+        assert_eq!(rejection_status_from_text("HTTP 403 Forbidden"), None);
+        assert_eq!(
+            rejection_status_from_text("HTTP 500 Internal Server Error"),
+            None
+        );
+        assert_eq!(rejection_status_from_text("connection refused"), None);
+        assert_eq!(rejection_status_from_text("HTTP/2 protocol error"), None);
     }
 
     /// Credential stripping mirrors the v3 process carrier's rule:

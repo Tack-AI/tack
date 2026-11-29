@@ -705,7 +705,30 @@ impl TuiApp {
         }
         // Follow-up: queue to run after the agent stops (unbound by default).
         if self.kb.matches("app.message.followUp", key) {
-            let text = self.editor.text();
+            // An open autocomplete menu is confirmed first, like Enter
+            // (upstream 27157503e): a command-name completion is queued with
+            // the follow-up, while a path/plugin completion is only inserted
+            // and the key is consumed (the next press queues).
+            let mut applied_command = false;
+            if let Some(auto) = self.autocomplete.take() {
+                let command_completion = auto.kind == autocomplete::Kind::SlashCommand;
+                let applied = if let Some(item) = auto.list.selected_item() {
+                    let text = autocomplete::apply(&self.editor.text(), &auto, &item.value);
+                    self.editor.set_text(&text);
+                    true
+                } else {
+                    false
+                };
+                if applied && !command_completion {
+                    return true;
+                }
+                applied_command = applied && command_completion;
+            }
+            let mut text = self.editor.text();
+            if applied_command {
+                // A command completion carries the separator Enter appends.
+                text = text.trim_end().to_string();
+            }
             if !text.trim().is_empty() {
                 self.editor.clear();
                 self.items

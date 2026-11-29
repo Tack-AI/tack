@@ -1569,6 +1569,13 @@ impl TuiApp {
 
     /// Test helper: pretend an agent run is active (queue paths).
     #[doc(hidden)]
+    /// Test hook: bind an app action at runtime. Default bindings load from
+    /// `<agentDir>/keybindings.json` when the app is constructed.
+    #[doc(hidden)]
+    pub fn test_bind_key(&mut self, action: &str, specs: &[&str]) {
+        self.kb.register(action, specs);
+    }
+
     pub fn test_set_running(&mut self, running: bool) {
         self.running = running;
     }

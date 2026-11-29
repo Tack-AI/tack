@@ -146,6 +146,14 @@ pub struct Capabilities {
     pub multiplexed: bool,
 }
 
+/// GNU screen drops 24-bit color unless its `truecolor` option is on, which an
+/// inherited `COLORTERM` cannot tell (upstream #10618). `screen-*-direct` is
+/// the truecolor build. Everything else keeps 24-bit: SGR 38;2 degrades
+/// gracefully where a terminal cannot render it.
+fn true_color_from_term(term: &str) -> bool {
+    !term.starts_with("screen") || term.ends_with("-direct")
+}
+
 impl Capabilities {
     /// Detect from the environment, then apply the capability overrides:
     /// env vars (`TACK_HYPERLINKS` / `TACK_TRUE_COLOR` / `TACK_IMAGE_PROTOCOL`)
@@ -179,12 +187,13 @@ impl Capabilities {
             term_program.as_str(),
             "vscode" | "windows_terminal" | "wezterm" | "ghostty" | "warp"
         ) || std::env::var("WT_SESSION").is_ok();
+        let true_color = true_color_from_term(&term);
 
         Capabilities {
             kitty_keyboard: kitty_like || modern,
             kitty_images: kitty_like && !multiplexed,
             iterm2_images: iterm && !multiplexed,
-            true_color: true, // assume 24-bit on anything modern; SGR 38;2 degrades gracefully
+            true_color,
             hyperlinks: !multiplexed || term_program.contains("tmux"),
             multiplexed,
         }
@@ -1054,7 +1063,7 @@ fn parse_osc11_response(data: &[u8]) -> Option<(u8, u8, u8)> {
 mod tests {
     use super::{
         Capabilities, CapabilityOverrides, ImageCapabilityOverride, burst_char, coalesce_burst,
-        finish_burst, fold_legacy_alt_key, is_release, sanitize_osc,
+        finish_burst, fold_legacy_alt_key, is_release, sanitize_osc, true_color_from_term,
     };
     use crate::input::{InputEvent, Key, KeyEvent, Modifiers};
 
@@ -1316,6 +1325,19 @@ mod tests {
         for value in ["auto", "", "half-block", "sixel"] {
             assert_eq!(CapabilityOverrides::parse_images(value), None, "{value}");
         }
+    }
+
+    /// GNU screen drops 24-bit color unless its `truecolor` option is on,
+    /// which an inherited `COLORTERM` cannot tell; `screen-*-direct` is the
+    /// truecolor build. Everything else keeps 24-bit.
+    #[test]
+    fn screen_falls_back_to_256_colors_unless_truecolor_build() {
+        assert!(!true_color_from_term("screen"));
+        assert!(!true_color_from_term("screen-256color"));
+        assert!(true_color_from_term("screen-256color-direct"));
+        assert!(true_color_from_term("xterm-256color"));
+        assert!(true_color_from_term("tmux-256color"));
+        assert!(true_color_from_term(""));
     }
 
     #[test]

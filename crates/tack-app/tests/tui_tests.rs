@@ -1208,6 +1208,65 @@ async fn alt_up_does_not_recall_an_already_drained_message() {
     assert!(frame.contains("in flight"), "user entry missing: {frame:?}");
 }
 
+/// Upstream 27157503e: Alt+Enter (follow-up) confirms the open autocomplete
+/// first. A command name is queued with the completion applied; a file path is
+/// only inserted, and the next press queues it.
+#[tokio::test]
+async fn follow_up_confirms_autocomplete_before_queueing() {
+    use tack_tui::{InputEvent, Key, KeyEvent, Modifiers};
+    let cwd = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(cwd.path().join("src")).unwrap();
+    std::fs::write(cwd.path().join("src/foo.ts"), "").unwrap();
+    let mut app = test_app(cwd.path()).await;
+    app.test_set_running(true);
+    app.test_bind_key("app.message.followUp", &["alt+enter"]);
+
+    // Slash command: "/mod" → "/model" is applied and queued, trimmed.
+    for c in ['/', 'm', 'o', 'd'] {
+        app.handle_input(InputEvent::Key(KeyEvent::plain(Key::Char(c))))
+            .await;
+    }
+    assert!(!app.test_autocomplete_labels().is_empty());
+    app.handle_input(InputEvent::Key(KeyEvent::new(Key::Enter, Modifiers::ALT)))
+        .await;
+    assert_eq!(app.test_editor_text(), "");
+    assert_eq!(app.test_queued_messages(), vec!["/model".to_string()]);
+    assert!(
+        app.test_autocomplete_labels().is_empty(),
+        "popup survived the follow-up confirmation"
+    );
+
+    // File path: the completion is inserted, nothing is queued yet.
+    for c in "check @src/fo".chars() {
+        app.handle_input(InputEvent::Key(KeyEvent::plain(Key::Char(c))))
+            .await;
+    }
+    // `@` completion walks the cwd in the background (process-wide cache), so
+    // the first query is empty until that walk lands. Re-trigger the compute
+    // with a cursor-only key until the popup appears.
+    for _ in 0..40 {
+        if !app.test_autocomplete_labels().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        app.handle_input(InputEvent::Key(KeyEvent::plain(Key::Home)))
+            .await;
+    }
+    assert!(!app.test_autocomplete_labels().is_empty());
+    app.handle_input(InputEvent::Key(KeyEvent::new(Key::Enter, Modifiers::ALT)))
+        .await;
+    assert_eq!(app.test_editor_text(), "check @src/foo.ts");
+    assert_eq!(app.test_queued_messages(), vec!["/model".to_string()]);
+
+    // The next press queues the completed text.
+    app.handle_input(InputEvent::Key(KeyEvent::new(Key::Enter, Modifiers::ALT)))
+        .await;
+    assert_eq!(
+        app.test_queued_messages(),
+        vec!["/model".to_string(), "check @src/foo.ts".to_string()]
+    );
+}
+
 #[tokio::test]
 async fn alt_up_recall_clears_a_stale_autocomplete_popup() {
     let cwd = tempfile::tempdir().unwrap();

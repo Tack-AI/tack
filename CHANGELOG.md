@@ -45,6 +45,24 @@ notice can parse entries (same convention as TS pi).
 
 ### Fixed
 
+- **MCP stateless fallback matches the reworked upstream revision**: `auto`
+  now retries `server/discover` for any rejected `initialize` — any JSON-RPC
+  error or a 4xx answer (401/403, 5xx, timeouts and socket failures are not
+  retried) — bounded to 10 seconds, and a failed retry reports both causes. A
+  Streamable-HTTP fixture covers JSON-RPC-error, plain-text-4xx and plain-500
+  answers and asserts the request order.
+- **Follow-up confirms autocomplete**: the follow-up key now applies the
+  selected completion first. A command name is queued with it; a path/plugin
+  completion is only inserted, and the next press queues it (upstream
+  `27157503e`).
+- **Kitty images survive a full redraw**: a destructive clear (`2J`/`3J`, for
+  example a window resize) drops the upload cache so the next frame re-sends
+  the pixel data instead of a placement whose image the terminal already
+  discarded.
+- **GNU screen keeps its colors**: screen does not forward 24-bit color
+  unless its `truecolor` option is on, which an inherited `COLORTERM` cannot
+  tell, so `TERM` values starting with `screen` now use 256 colors (except the
+  `screen-*-direct` build).
 - **Prompt templates keep apostrophes and unclosed quotes intact**:
   `doesn't` no longer opens a quote that swallows the rest of the line, `\"`
   and `\'` inside the matching quote produce the quote character, and an

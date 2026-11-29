@@ -405,6 +405,10 @@ impl MainScreenRenderer {
             let mut buffer = String::from("\x1b[?2026h");
             if clear {
                 buffer.push_str("\x1b[2J\x1b[H\x1b[3J"); // clear screen + scrollback
+                // ED3 also drops the terminal's copies of Kitty images, so
+                // the upload cache must not answer the next frame with a
+                // bare placement (the image would stay invisible).
+                renderer.kitty_transmitted.clear();
             }
             for (i, line) in new_lines.iter().enumerate() {
                 if i > 0 {
@@ -859,43 +863,53 @@ mod tests {
         lines
     }
 
+    /// Once the terminal has the bitmap, a non-destructive re-anchor only
+    /// needs a delete + tiny placement — re-sending megabytes per frame is
+    /// what made streaming crawl with an image on screen.
     #[test]
     fn kitty_rerender_replaces_payload_with_tiny_placement() {
+        let mut renderer = MainScreenRenderer::new();
+        let transmission = "\x1b_Ga=T,f=100,q=2,i=7,c=40,r=10;PAYLOAD-\x1b\\".to_string();
+        assert_eq!(renderer.kitty_line(&transmission), transmission);
+        let cheap = renderer.kitty_line(&transmission);
+        assert!(
+            cheap.contains("\x1b_Ga=d,d=i,i=7,q=2\x1b\\\x1b_Ga=p,q=2,i=7,c=40,r=10\x1b\\"),
+            "second placement must be cheap: {cheap:?}"
+        );
+        assert!(!cheap.contains("PAYLOAD-"));
+    }
+
+    /// A destructive full redraw (`2J`/`3J`) drops the terminal's image
+    /// copies, so the next frame must re-transmit the pixel data instead of
+    /// repeating a placement whose image no longer exists (upstream
+    /// `be2744d95` / `#12548`).
+    #[test]
+    fn kitty_clear_retransmits_the_payload() {
         let mut renderer = MainScreenRenderer::new();
         let mut out = Vec::new();
         renderer
             .render(&kitty_frame(&["first"]), 80, 5, false, &mut out)
             .unwrap();
-        let first = String::from_utf8_lossy(&out);
-        assert!(first.contains("a=T"), "first render transmits: {first:?}");
-        assert!(first.contains("PAYLOAD-"));
+        assert!(String::from_utf8_lossy(&out).contains("PAYLOAD-"));
 
-        // Any full re-render (here: width change) must re-anchor the image
-        // with a cheap placement, not re-transmit the pixel data.
+        // A width change forces the destructive full render.
         out.clear();
         renderer
             .render(&kitty_frame(&["first"]), 120, 5, false, &mut out)
             .unwrap();
         let second = String::from_utf8_lossy(&out);
         assert!(
-            !second.contains("PAYLOAD-"),
-            "re-render re-transmitted the payload"
-        );
-        assert!(
-            second.contains("\x1b_Ga=d,d=i,i=7,q=2\x1b\\\x1b_Ga=p,q=2,i=7,c=40,r=10\x1b\\"),
-            "re-render missing delete+placement: {second:?}"
+            second.contains("PAYLOAD-"),
+            "after a clear the payload must be transmitted again: {second:?}"
         );
 
-        // And again on the next full re-render.
+        // The next destructive render transmits once more (the cache was
+        // only valid until the clear).
         out.clear();
         renderer
             .render(&kitty_frame(&["first"]), 100, 5, false, &mut out)
             .unwrap();
-        let third = String::from_utf8_lossy(&out);
-        assert!(
-            !third.contains("PAYLOAD-"),
-            "third render re-transmitted the payload"
-        );
+        assert!(String::from_utf8_lossy(&out).contains("PAYLOAD-"));
     }
 
     #[test]
