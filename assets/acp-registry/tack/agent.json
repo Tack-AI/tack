@@ -1,7 +1,7 @@
 {
   "id": "tack",
   "name": "tack",
-  "version": "1.0.22",
+  "version": "1.0.23",
   "description": "Rust reimplementation of the pi coding agent — interactive TUI, ACP editor integration, JSONL RPC, and remote sessions. Wire- and storage-compatible with TypeScript pi.",
   "repository": "https://github.com/Tack-AI/tack",
   "website": "https://github.com/Tack-AI/tack#readme",
@@ -11,38 +11,38 @@
   "distribution": {
     "binary": {
       "darwin-aarch64": {
-        "archive": "https://github.com/Tack-AI/tack/releases/download/tack-v1.0.22/tack-aarch64-apple-darwin.tar.gz",
-        "sha256": "a0d53dfe388442a41603924e773b075f99f39a8e22f4b9364b1e3c8e58576701",
+        "archive": "https://github.com/Tack-AI/tack/releases/download/tack-v1.0.23/tack-aarch64-apple-darwin.tar.gz",
+        "sha256": "0dcd0b4caa40e5338ccaad61b739bd4c156a6390fdca1333cf56687a834c3496",
         "cmd": "./tack",
         "args": ["acp"]
       },
       "darwin-x86_64": {
-        "archive": "https://github.com/Tack-AI/tack/releases/download/tack-v1.0.22/tack-x86_64-apple-darwin.tar.gz",
-        "sha256": "111ea5e5932db728ffda9e7c53ad2226d46abbb2b57b92115d0e0459e38134c7",
+        "archive": "https://github.com/Tack-AI/tack/releases/download/tack-v1.0.23/tack-x86_64-apple-darwin.tar.gz",
+        "sha256": "64ef5f095bcca81dcd1735af4678316e5bd3bd1fec3384a85f2b94147f55e3de",
         "cmd": "./tack",
         "args": ["acp"]
       },
       "linux-aarch64": {
-        "archive": "https://github.com/Tack-AI/tack/releases/download/tack-v1.0.22/tack-aarch64-unknown-linux-gnu.tar.gz",
-        "sha256": "b6b32555bd4c21d0864f2bf28740948f4ccff9c9fb450b3d674f2cc9f12aebb7",
+        "archive": "https://github.com/Tack-AI/tack/releases/download/tack-v1.0.23/tack-aarch64-unknown-linux-gnu.tar.gz",
+        "sha256": "98c617d45cf72dc0d3524a5aea88ff90bf9c1fb6d2df3e572211dbc062d95ec7",
         "cmd": "./tack",
         "args": ["acp"]
       },
       "linux-x86_64": {
-        "archive": "https://github.com/Tack-AI/tack/releases/download/tack-v1.0.22/tack-x86_64-unknown-linux-gnu.tar.gz",
-        "sha256": "9e4aa35d8eb2a72db047a65b777ca3de3cea5706f3ae96a924b3ec1ab614ab87",
+        "archive": "https://github.com/Tack-AI/tack/releases/download/tack-v1.0.23/tack-x86_64-unknown-linux-gnu.tar.gz",
+        "sha256": "04be659e7bb8b9cc841f9054d3a642e634e74ec6ad224d214674d9d1573280ec",
         "cmd": "./tack",
         "args": ["acp"]
       },
       "windows-aarch64": {
-        "archive": "https://github.com/Tack-AI/tack/releases/download/tack-v1.0.22/tack-aarch64-pc-windows-msvc.zip",
-        "sha256": "3d134d25a8d2ecc3e5b6100ad0791ebc50619e2e1866ac93e4c773ce878679f9",
+        "archive": "https://github.com/Tack-AI/tack/releases/download/tack-v1.0.23/tack-aarch64-pc-windows-msvc.zip",
+        "sha256": "7132a8b417ee82cb185cb30153e21d91af7965d411a7bce15568f209fd5d7341",
         "cmd": "tack.exe",
         "args": ["acp"]
       },
       "windows-x86_64": {
-        "archive": "https://github.com/Tack-AI/tack/releases/download/tack-v1.0.22/tack-x86_64-pc-windows-msvc.zip",
-        "sha256": "44da37a8950ab6c99d1a749b15152c95991149381e62fee6ec6637eb1b261215",
+        "archive": "https://github.com/Tack-AI/tack/releases/download/tack-v1.0.23/tack-x86_64-pc-windows-msvc.zip",
+        "sha256": "346b5a0ca755ab59d5c8b127d2f8a522df1bd6719fa6729d0fd8abd3d918c447",
         "cmd": "tack.exe",
         "args": ["acp"]
       }
