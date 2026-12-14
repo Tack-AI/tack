@@ -4,7 +4,7 @@ All notable changes to Tack are documented here. The format follows
 `## [x.y.z]` version headers so `/changelog` and the startup "what's new"
 notice can parse entries (same convention as TS pi).
 
-## [Unreleased]
+## [1.0.24] - 2026-12-14
 
 ### Fixed
 
@@ -14,6 +14,14 @@ notice can parse entries (same convention as TS pi).
   plus the `authStatus` capability marker. Air can leave its sign-in loading
   state and keep using tack's own provider credentials; no JetBrains AI login
   is involved.
+
+### Security
+
+- **Dependency advisories cleared**: `cargo deny check` passes again after new
+  RustSec advisories landed against the previous lockfile. This release updates
+  `serde_json` to 1.0.157, `wasmtime`/`wiggle` to 50.0.4, and `jsonwebtoken`
+  to 12 with `ed25519-dalek` 3 (`curve25519-dalek` 5.1), covering
+  RUSTSEC-2026-0620, -0633…-0648, -0649/-0650, and -0659.
 
 ## [1.0.23] - 2026-11-29
 
