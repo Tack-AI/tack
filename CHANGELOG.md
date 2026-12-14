@@ -4,6 +4,17 @@ All notable changes to Tack are documented here. The format follows
 `## [x.y.z]` version headers so `/changelog` and the startup "what's new"
 notice can parse entries (same convention as TS pi).
 
+## [Unreleased]
+
+### Fixed
+
+- **ACP: JetBrains Air no longer times out on "Choose AI Provider"**: `tack acp`
+  now advertises one agent-managed auth method ("Use tack's own configuration")
+  and pushes the JetBrains `_auth/status_update` extension (`kind: external`)
+  plus the `authStatus` capability marker. Air can leave its sign-in loading
+  state and keep using tack's own provider credentials; no JetBrains AI login
+  is involved.
+
 ## [1.0.23] - 2026-11-29
 
 ### Added

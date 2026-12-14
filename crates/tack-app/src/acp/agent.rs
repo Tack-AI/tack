@@ -6,17 +6,17 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use agent_client_protocol::{
-    Agent, AgentCapabilities, AuthenticateRequest, AuthenticateResponse, AvailableCommand,
-    AvailableCommandsUpdate, CancelNotification, ClientCapabilities, ContentBlock, Cost,
-    CurrentModeUpdate, Error, Implementation, InitializeRequest, InitializeResponse,
-    LoadSessionRequest, LoadSessionResponse, ModelId, ModelInfo, NewSessionRequest,
-    NewSessionResponse, PromptCapabilities, PromptRequest, PromptResponse, SessionConfigId,
-    SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelect,
-    SessionConfigSelectOption, SessionConfigSelectOptions, SessionConfigValueId, SessionId,
-    SessionInfoUpdate, SessionMode, SessionModeId, SessionModeState, SessionModelState,
-    SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
-    SetSessionConfigOptionResponse, SetSessionModeRequest, SetSessionModeResponse,
-    SetSessionModelRequest, SetSessionModelResponse, UsageUpdate,
+    Agent, AgentCapabilities, AuthMethod, AuthMethodAgent, AuthenticateRequest,
+    AuthenticateResponse, AvailableCommand, AvailableCommandsUpdate, CancelNotification,
+    ClientCapabilities, ContentBlock, Cost, CurrentModeUpdate, Error, ExtNotification,
+    Implementation, InitializeRequest, InitializeResponse, LoadSessionRequest, LoadSessionResponse,
+    ModelId, ModelInfo, NewSessionRequest, NewSessionResponse, PromptCapabilities, PromptRequest,
+    PromptResponse, SessionConfigId, SessionConfigKind, SessionConfigOption,
+    SessionConfigOptionCategory, SessionConfigSelect, SessionConfigSelectOption,
+    SessionConfigSelectOptions, SessionConfigValueId, SessionId, SessionInfoUpdate, SessionMode,
+    SessionModeId, SessionModeState, SessionModelState, SessionNotification, SessionUpdate,
+    SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, SetSessionModeRequest,
+    SetSessionModeResponse, SetSessionModelRequest, SetSessionModelResponse, UsageUpdate,
 };
 use tack_agent_core::{
     AgentContext, AgentEvent, AgentHooks, AgentLoopConfig, AgentMessage, BeforeToolCallContext,
@@ -52,6 +52,26 @@ impl std::fmt::Debug for TackAcpAgent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TackAcpAgent").finish_non_exhaustive()
     }
+}
+
+/// ACP auth method id advertised to clients that require a sign-in choice
+/// (notably JetBrains Air). tack keeps its own provider credentials, so
+/// "authenticating" means "use what tack already has" — no client-side login.
+const SELF_CONFIGURED_AUTH_METHOD_ID: &str = "tack-config";
+
+/// The single auth method every ACP client sees. Agent-managed methods are
+/// supported by Zed, IntelliJ AI Assistant, and Air; clients that do not know
+/// the id ignore it.
+fn self_configured_auth_method() -> AuthMethod {
+    AuthMethod::Agent(
+        AuthMethodAgent::new(
+            SELF_CONFIGURED_AUTH_METHOD_ID,
+            "Use tack's own configuration",
+        )
+        .description(
+            "Uses the provider, credentials, and endpoints already configured for tack (environment, auth.json, or cloud credentials). No separate sign-in is required.",
+        ),
+    )
 }
 
 /// CLI/session overrides for ACP mode. Precedence: these flags win over
@@ -172,6 +192,46 @@ impl TackAcpAgent {
             settings,
             no_mcp: false,
         }
+    }
+
+    /// Report that tack manages its own credentials. JetBrains Air uses this
+    /// JetBrains ACP extension to label the agent as self-managed instead of
+    /// waiting for a login method that tack never needs. Other clients drop
+    /// the unknown notification silently.
+    ///
+    /// Sent from a spawned task so the `initialize` response (or the
+    /// `authenticate` result) is written first; notification handlers are
+    /// installed before the handshake, but some clients only start listening
+    /// after it.
+    fn publish_auth_status(&self) {
+        use agent_client_protocol::Client;
+        let conn = self.shared_conn.borrow().clone();
+        let Some(conn) = conn else {
+            return;
+        };
+        let payload = serde_json::json!({
+            "authStatus": {
+                "kind": "external",
+                "label": "tack",
+                "detail": format!("provider={} model={}", self.model.provider, self.model.id),
+            }
+        });
+        let params = match serde_json::value::to_raw_value(&payload) {
+            Ok(raw) => raw,
+            Err(e) => {
+                tracing::debug!("could not encode _auth/status_update: {e}");
+                return;
+            }
+        };
+        tokio::task::spawn_local(async move {
+            tokio::task::yield_now().await;
+            if let Err(e) = conn
+                .ext_notification(ExtNotification::new("auth/status_update", params.into()))
+                .await
+            {
+                tracing::debug!("_auth/status_update failed: {e}");
+            }
+        });
     }
 
     fn notify(&self, session_id: &SessionId, update: SessionUpdate) {
@@ -659,6 +719,12 @@ impl Agent for TackAcpAgent {
         args: InitializeRequest,
     ) -> agent_client_protocol::Result<InitializeResponse> {
         *self.client_capabilities.borrow_mut() = args.client_capabilities.clone();
+        // Advertise the JetBrains `authStatus` extension (an empty marker).
+        // Air keys its provider chooser on the `_auth/status_update` push
+        // below; without it a custom agent is treated as "not logged in"
+        // until the chooser times out.
+        let mut meta = agent_client_protocol::Meta::new();
+        meta.insert("authStatus".to_string(), serde_json::json!({}));
         let capabilities = AgentCapabilities::new()
             .load_session(true)
             .prompt_capabilities(
@@ -666,7 +732,8 @@ impl Agent for TackAcpAgent {
                     .image(true)
                     .audio(false)
                     .embedded_context(false),
-            );
+            )
+            .meta(meta);
         // Version negotiation (ACP spec): answer with the newest version we
         // support, never higher than the client's. Echoing the client's
         // version verbatim would falsely claim support for a newer protocol.
@@ -676,15 +743,26 @@ impl Agent for TackAcpAgent {
         );
         // Identify ourselves: clients show agentInfo in pickers/about UIs.
         let agent_info = Implementation::new("tack", env!("CARGO_PKG_VERSION")).title("tack");
+        self.publish_auth_status();
         Ok(InitializeResponse::new(version)
             .agent_capabilities(capabilities)
+            .auth_methods(vec![self_configured_auth_method()])
             .agent_info(agent_info))
     }
 
     async fn authenticate(
         &self,
-        _args: AuthenticateRequest,
+        args: AuthenticateRequest,
     ) -> agent_client_protocol::Result<AuthenticateResponse> {
+        // `tack-config` means "use the credentials tack already has"; there is
+        // nothing for the client to perform. Succeed and refresh the auth
+        // status so JetBrains Air stops gating the composer on its own login.
+        if args.method_id.0.as_ref() == SELF_CONFIGURED_AUTH_METHOD_ID {
+            self.publish_auth_status();
+            return Ok(AuthenticateResponse::new());
+        }
+        // Older/other clients may call authenticate without a method id (or
+        // with a stale one); keep the pre-existing credential check for them.
         match self.auth.resolve().await {
             Ok(auth) if auth.api_key.is_some() || !auth.headers.is_empty() => {
                 Ok(AuthenticateResponse::new())
@@ -1485,6 +1563,59 @@ mod tests {
             headers: None,
             compat: None,
         }
+    }
+
+    /// JetBrains Air only leaves its "Choose AI Provider" loading state when
+    /// the agent advertises an auth method or reports an auth identity. Tack
+    /// has no login of its own, so it advertises a single agent-managed method
+    /// and pushes the `authStatus` extension (`kind: external`).
+    #[tokio::test]
+    async fn initialize_advertises_self_managed_auth_for_jetbrains_air() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let agent = TackAcpAgent::with_dependencies(
+                    Rc::new(RefCell::new(None)),
+                    test_model(),
+                    Arc::new(StubProvider),
+                    Arc::new(tack_ai::oauth::StaticAuth::from(Some("key".to_string()))),
+                    Settings::default(),
+                    None,
+                );
+                let response = agent
+                    .initialize(InitializeRequest::new(
+                        agent_client_protocol::ProtocolVersion::LATEST,
+                    ))
+                    .await
+                    .unwrap();
+
+                let method = response
+                    .auth_methods
+                    .first()
+                    .expect("Air needs an auth method to leave its loading state");
+                match method {
+                    AuthMethod::Agent(method) => {
+                        assert_eq!(method.id.0.as_ref(), SELF_CONFIGURED_AUTH_METHOD_ID);
+                        assert!(method.name.contains("tack"));
+                    }
+                    other => panic!("expected an agent-managed auth method, got {other:?}"),
+                }
+                assert!(
+                    response
+                        .agent_capabilities
+                        .meta
+                        .as_ref()
+                        .is_some_and(|meta| meta.contains_key("authStatus")),
+                    "the authStatus extension must be advertised"
+                );
+
+                let authenticated = agent
+                    .authenticate(AuthenticateRequest::new(SELF_CONFIGURED_AUTH_METHOD_ID))
+                    .await
+                    .unwrap();
+                assert_eq!(authenticated, AuthenticateResponse::new());
+            })
+            .await;
     }
 
     fn test_hooks(mode: &str) -> AcpHooks {

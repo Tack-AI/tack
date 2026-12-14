@@ -186,13 +186,19 @@ Rust workspace 的各个 crate **不发布到 crates.io**，也不提供 semver
 ### 2.4 ACP —— Agent Client Protocol（级别：版本化，跟随上游）
 
 **当前状态（证据）。** `crates/tack-app/src/acp/` 通过
-`agent-client-protocol` crate（版本 **0.9.5**，`crates/tack-app/Cargo.toml`，
+`agent-client-protocol` crate（版本 **0.10.0**，`crates/tack-app/Cargo.toml`，
 启用 `unstable_session_model`、`unstable_session_usage`、
 `unstable_session_info_update` feature）实现
 [Agent Client Protocol](https://agentclientprotocol.com)，并协商
 `agent_client_protocol::ProtocolVersion::LATEST`
 （`crates/tack-app/src/acp/agent.rs`）。协议版本由上游 crate/规范定义，
 而非由 tack 定义。
+
+Tack 会声明一个由 agent 自行管理的认证方法，并发送 JetBrains 的
+`authStatus` ACP 扩展（`_auth/status_update`，通过
+`agentCapabilities._meta.authStatus` 声明）。这样带强制登录门的客户端
+（JetBrains Air）不会一直等待 Tack 永远不会发起的登录；不认识该扩展的客户端
+会忽略它和这个认证方法，而该方法本身是标准的 ACP `agent` 方法。
 
 **承诺。** Tack 跟踪上游 ACP 的稳定版本，并按 ACP 规范协商版本。
 ACP 侧的破坏性变更只通过上游 crate 升级进入，会在 CHANGELOG 中

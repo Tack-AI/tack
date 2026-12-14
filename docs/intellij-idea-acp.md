@@ -65,11 +65,33 @@ How the ACP interfaces Tack implements show up in IDEA:
 - **Model selector**: model list from the provider catalog.
 - **Thinking-effort selector**: provided per the model's `thinkingLevelMap`.
 - Session loading: `session/load` supports history replay.
+- **No client-side sign-in**: `initialize` advertises a single agent-managed
+  method, *Use tack's own configuration*, and pushes the JetBrains
+  `_auth/status_update` extension (`kind: external`). Clients that require an
+  explicit login choice (JetBrains Air) can select it once; tack keeps using
+  its own provider, API key, OAuth, or cloud credentials.
 - Tool output: sent as a fenced code block (```` ``` ````). JetBrains
   renders tool text as Markdown, so unfenced output would be reinterpreted —
   a `---` separator in shell output promotes the preceding lines to a setext
   heading (the "giant font" symptom), `*`/`` ` ``/`-` become emphasis, code
   spans and lists. Fencing keeps the output verbatim.
+
+## JetBrains Air: "Choose AI Provider"
+
+Air treats a custom ACP agent as needing an authorization source before a
+session can start. Older tack builds advertised no auth methods and no auth
+identity, so Air waited for sign-in options and finally showed *The Sign-in
+options did not load in time. Open Accounts or try Again.*
+
+Current builds advertise **Use tack's own configuration** and report an
+external auth status. In the chooser, select that entry (or the `tack` entry
+marked with the account icon). Do **not** select an OpenAI, Anthropic, or
+JetBrains AI entry — tack never uses the provider chosen in Air; it always uses
+its own configuration. Air remembers the choice for the agent, so later
+sessions skip the dialog.
+
+If the entry is missing, upgrade tack: `tack --version` must be a build that
+contains this behavior. No JetBrains AI subscription is required.
 
 ## MCP integration (optional)
 
@@ -95,6 +117,7 @@ Tack will load these MCP configurations from the `mcpServers` passed in by the c
 | --- | --- |
 | Agent doesn't appear in the list | Check that `acp.json` is valid JSON; restart the IDE |
 | Agent fails to start | Make sure `command` is a full path; run `tack acp` manually in a terminal to verify |
+| Air shows "The Sign-in options did not load in time" | Upgrade to a tack build with the ACP auth method, then select **Use tack's own configuration** in **Choose AI Provider**; see [JetBrains Air](#jetbrains-air-choose-ai-provider) |
 | Need detailed logs | AI Chat top-right → **Get ACP Logs**; for even more detailed request/response logs, enable `llm.agent.extended.logging` in the Registry (double-press `Shift` → type Registry) and restart the IDE |
 
 > Note: with `llm.agent.extended.logging` enabled, logs may contain sensitive information such as conversation content — redact before sharing.

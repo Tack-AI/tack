@@ -211,12 +211,19 @@ binary and its externally observable behavior.
 
 **Current state (evidence).** `crates/tack-app/src/acp/` implements the
 [Agent Client Protocol](https://agentclientprotocol.com) via the
-`agent-client-protocol` crate at **0.9.5** (`crates/tack-app/Cargo.toml`,
+`agent-client-protocol` crate at **0.10.0** (`crates/tack-app/Cargo.toml`,
 with `unstable_session_model`, `unstable_session_usage`,
 `unstable_session_info_update` features) and negotiates
 `agent_client_protocol::ProtocolVersion::LATEST`
 (`crates/tack-app/src/acp/agent.rs`). The protocol version is defined by the
 upstream crate/spec, not by tack.
+
+Tack advertises one agent-managed authentication method and emits the JetBrains
+`authStatus` ACP extension (`_auth/status_update`, advertised through
+`agentCapabilities._meta.authStatus`). This exists so clients with a mandatory
+sign-in gate (JetBrains Air) do not wait for a login tack never performs;
+clients that do not know the extension ignore both, and the auth method is a
+standard ACP `agent` method.
 
 **Commitment.** Tack tracks stable upstream ACP releases and negotiates
 the version per the ACP spec. ACP-side breaking changes arrive only via
