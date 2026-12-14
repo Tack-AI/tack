@@ -116,6 +116,20 @@ fn read_jsonrpc_line(agent: &mut Agent) -> serde_json::Value {
     value
 }
 
+/// Read until the JSON-RPC response with the given `id` arrives, skipping
+/// notifications (e.g. the `_auth/status_update` extension pushed after
+/// initialize), which carry no `id`.
+fn read_response(agent: &mut Agent, id: i64) -> serde_json::Value {
+    loop {
+        let value = read_jsonrpc_line(agent);
+        if value.get("id").is_none() || value["id"].is_null() {
+            continue;
+        }
+        assert_eq!(value["id"], serde_json::json!(id), "{value}");
+        return value;
+    }
+}
+
 #[test]
 fn acp_stdio_initialize_and_new_session() {
     let mut agent = spawn_agent();
@@ -132,8 +146,7 @@ fn acp_stdio_initialize_and_new_session() {
             }
         }),
     );
-    let response = read_jsonrpc_line(&mut agent);
-    assert_eq!(response["id"], serde_json::json!(1));
+    let response = read_response(&mut agent, 1);
     assert!(
         response["result"]["protocolVersion"].is_number(),
         "{response}"
@@ -155,8 +168,7 @@ fn acp_stdio_initialize_and_new_session() {
             "params": {"cwd": std::env::temp_dir().to_string_lossy(), "mcpServers": []}
         }),
     );
-    let response = read_jsonrpc_line(&mut agent);
-    assert_eq!(response["id"], serde_json::json!(2));
+    let response = read_response(&mut agent, 2);
     assert!(response["result"]["sessionId"].is_string(), "{response}");
 
     drop(agent.stdin);
