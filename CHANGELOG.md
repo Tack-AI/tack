@@ -4,6 +4,49 @@ All notable changes to Tack are documented here. The format follows
 `## [x.y.z]` version headers so `/changelog` and the startup "what's new"
 notice can parse entries (same convention as TS pi).
 
+## [1.0.25] - 2026-12-27
+
+### Changed
+
+- **Automatic compaction defaults to 90% context occupancy**: when
+  `compaction.reserveTokens` is omitted at both the ordinary and active-model
+  override levels, Tack now reserves 10% of the model's context window instead
+  of a fixed 16,384 tokens. Explicit numeric reserves (including `0`) keep
+  their exact fixed-token behavior; set `reserveTokens: 16384` to restore the
+  previous threshold. `/context` shows the resolved reserve and trigger.
+- **`subagents.maxConcurrent` defaults to 4**: parallel and background
+  subagents now share a default cap of 4 concurrent child loops instead of
+  being unbounded, limiting cargo/rustc/test-binary process fan-out on
+  developer machines. Set `subagents.maxConcurrent: 0` to restore unlimited
+  concurrency.
+
+### Fixed
+
+- **Subagents no longer spawn a private `rust-analyzer` per subagent or
+  bypass sandbox/LSP settings**: previously every subagent built default
+  `ToolServices` with its own `LspManager` (`edit_feedback: true`,
+  `disabled: false`) and no `sandbox`, so every `.rs` edit/write spawned a
+  full language server per subagent even with `features.lsp: false` or
+  `lspEditFeedback: false`, and subagent bash ran unsandboxed. Now
+  same-checkout subagents share the session's `LspManager` (one warm server,
+  session `lspEditFeedback`/`lspServers`/`features.lsp` respected) and
+  worktree subagents get a worktree-rooted manager with automatic post-edit
+  feedback disabled (explicit `lsp` calls still work on demand). Concurrent
+  first-time `LspManager::client_for` calls for the same extension are also
+  serialized so parallel subagents cannot race and spawn duplicate servers
+  before the first one is cached. Subagent bash now inherits the session OS
+  sandbox policy with its primary writable root rebased to the child's
+  checkout (keeping `additionalDirs`).
+- **ACP `ask_user` asks form-capable editors instead of failing as headless**:
+  `tack acp` advertised `ask_user` but never installed an `AskUserHandler`, so
+  every call returned "ask_user is unavailable in this mode" (most visible
+  with `codebuddy` models, which frequently ask structured questions).
+  Clients advertising `clientCapabilities.elicitation.form` (Zed, current
+  JetBrains AI Chat) now receive the questions as one native ACP
+  `elicitation/create` form and their answers return to the agent; declining
+  or cancelling behaves like TUI Esc. Clients without form elicitation keep
+  the in-band fallback.
+
 ## [1.0.24] - 2026-12-14
 
 ### Fixed
@@ -62,47 +105,8 @@ notice can parse entries (same convention as TS pi).
   retries included) with the response `status` and `headers`, so handlers can
   read `retry-after` and rate-limit information.
 
-### Changed
-
-- **Automatic compaction defaults to 90% context occupancy**: when
-  `compaction.reserveTokens` is omitted at both the ordinary and active-model
-  override levels, Tack now reserves 10% of the model's context window instead
-  of a fixed 16,384 tokens. Explicit numeric reserves (including `0`) keep
-  their exact fixed-token behavior; set `reserveTokens: 16384` to restore the
-  previous threshold. `/context` shows the resolved reserve and trigger.
-- **`subagents.maxConcurrent` defaults to 4**: parallel and background
-  subagents now share a default cap of 4 concurrent child loops instead of
-  being unbounded, limiting cargo/rustc/test-binary process fan-out on
-  developer machines. Set `subagents.maxConcurrent: 0` to restore unlimited
-  concurrency.
-
 ### Fixed
 
-- **Subagents no longer spawn a private `rust-analyzer` per subagent or
-  bypass sandbox/LSP settings**: previously every subagent built default
-  `ToolServices` with its own `LspManager` (`edit_feedback: true`,
-  `disabled: false`) and no `sandbox`, so every `.rs` edit/write spawned a
-  full language server per subagent even with `features.lsp: false` or
-  `lspEditFeedback: false`, and subagent bash ran unsandboxed. Now
-  same-checkout subagents share the session's `LspManager` (one warm server,
-  session `lspEditFeedback`/`lspServers`/`features.lsp` respected) and
-  worktree subagents get a worktree-rooted manager with automatic post-edit
-  feedback disabled (explicit `lsp` calls still work on demand). Concurrent
-  first-time `LspManager::client_for` calls for the same extension are also
-  serialized so parallel subagents cannot race and spawn duplicate servers
-  before the first one is cached. Subagent bash now inherits the session OS
-  sandbox policy with its primary writable root rebased to the child's
-  checkout (keeping `additionalDirs`).
-
-- **ACP `ask_user` asks form-capable editors instead of failing as headless**:
-  `tack acp` advertised `ask_user` but never installed an `AskUserHandler`, so
-  every call returned "ask_user is unavailable in this mode" (most visible
-  with `codebuddy` models, which frequently ask structured questions).
-  Clients advertising `clientCapabilities.elicitation.form` (Zed, current
-  JetBrains AI Chat) now receive the questions as one native ACP
-  `elicitation/create` form and their answers return to the agent; declining
-  or cancelling behaves like TUI Esc. Clients without form elicitation keep
-  the in-band fallback.
 - **ACP session replay carries tool output**: `session/load` re-sent tool
   calls as completed-but-empty cards, so clients that resume a session from
   the agent (Zed, JetBrains AI Chat) showed every bash/read/write result as a
