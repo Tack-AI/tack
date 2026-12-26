@@ -221,8 +221,18 @@ fn cut_point_respects_budget() {
 #[test]
 fn should_compact_threshold() {
     let settings = DEFAULT_COMPACTION_SETTINGS;
-    assert!(should_compact(200_000 - 16_384 + 1, 200_000, &settings));
+    // An omitted reserve uses 10% of the active model's window (90% trigger).
+    assert!(!should_compact(180_000, 200_000, &settings));
+    assert!(should_compact(180_001, 200_000, &settings));
     assert!(!should_compact(1000, 200_000, &settings));
+
+    // An explicit token budget retains its exact fixed-reserve semantics.
+    let fixed = CompactionSettings {
+        reserve_tokens: Some(16_384),
+        ..settings
+    };
+    assert!(!should_compact(200_000 - 16_384, 200_000, &fixed));
+    assert!(should_compact(200_000 - 16_384 + 1, 200_000, &fixed));
     assert!(!should_compact(
         1_000_000,
         200_000,

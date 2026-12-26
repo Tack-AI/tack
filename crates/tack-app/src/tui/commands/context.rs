@@ -176,7 +176,7 @@ impl TuiApp {
             .settings
             .compaction_for_model(&self.state.model.provider, &self.state.model.id)
         {
-            Ok(settings) => settings.reserve_tokens,
+            Ok(settings) => settings.reserve_tokens_for_window(window),
             Err(e) => {
                 self.notice(e.to_string(), NoticeKind::Error);
                 return;

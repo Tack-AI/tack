@@ -360,7 +360,7 @@ Code Mode 原为本列表第 6 项，已由 2026-11-28 的范围决策撤销；�
 | --- | --- |
 | `b82477b7b` + `7a6bd5a97` + `14b804d80` | OpenAI 官方 API 之外的 instruction 消息默认使用 `system`；只有 `requiresToolsWithToolHistory` 显式开启时才发送空 `tools: []`；`requiresNonNullAssistantContent` 独立控制工具调用 assistant 回放使用 `""`。显式 `supportsDeveloperRole` 仍覆盖自动探测。请求级测试覆盖 OpenAI/Groq/OpenRouter role、vLLM 风格空 tools、两个 opt-in，以及 null 与空字符串 assistant content。 |
 | `a635f390` 的局部 | `/resume` 刷新在 rename 和排序切换时按 path 保持选中会话；删除时选择下一行，末尾则选择前一行。Tack 是同步加载而非渐进加载，无需上游 pending-partial-list 机制。测试使用真实命名 session 文件。 |
-| `6fcb48670` | compaction history、split-turn prefix、abandoned-branch summary 直接使用 `model.max_tokens`；模型上限为 0 时省略覆盖。`reserveTokens` 仅保留为 compaction 触发阈值。测试捕获 provider options，验证使用模型上限而非 reserve 派生预算。 |
+| `6fcb48670` | compaction history、split-turn prefix、abandoned-branch summary 直接使用 `model.max_tokens`；模型上限为 0 时省略覆盖。`reserveTokens` 仅保留为 compaction 触发阈值。测试捕获 provider options，验证使用模型上限而非 reserve 派生预算。**Tack 策略差异**：普通设置和当前模型 override 都省略该字段时，默认预留 `contextWindow` 的 10%（约 90% 占用触发），不再固定为 16,384 tokens；显式数字仍按固定 token 数生效。 |
 
 ### 第三批上游正确性修复落地（未发布）
 

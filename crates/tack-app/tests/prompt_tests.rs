@@ -107,7 +107,7 @@ fn settings_deep_merge_project_wins() {
     let settings = Settings::load(&project, &agent_dir);
     assert_eq!(settings.default_model.as_deref(), Some("project-model"));
     // Global compaction override survives (project didn't touch it).
-    assert_eq!(settings.compaction.reserve_tokens, 8192);
+    assert_eq!(settings.compaction.reserve_tokens, Some(8192));
     // Defaults elsewhere.
     assert_eq!(settings.compaction.keep_recent_tokens, 20000);
 }

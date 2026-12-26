@@ -62,6 +62,15 @@ notice can parse entries (same convention as TS pi).
   retries included) with the response `status` and `headers`, so handlers can
   read `retry-after` and rate-limit information.
 
+### Changed
+
+- **Automatic compaction defaults to 90% context occupancy**: when
+  `compaction.reserveTokens` is omitted at both the ordinary and active-model
+  override levels, Tack now reserves 10% of the model's context window instead
+  of a fixed 16,384 tokens. Explicit numeric reserves (including `0`) keep
+  their exact fixed-token behavior; set `reserveTokens: 16384` to restore the
+  previous threshold. `/context` shows the resolved reserve and trigger.
+
 ### Fixed
 
 - **ACP session replay carries tool output**: `session/load` re-sent tool

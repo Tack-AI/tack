@@ -878,6 +878,7 @@ impl Settings {
                         reserve_tokens: c
                             .get("reserveTokens")
                             .and_then(|v| v.as_u64())
+                            .map(Some)
                             .unwrap_or(d.reserve_tokens),
                         keep_recent_tokens: c
                             .get("keepRecentTokens")
@@ -1118,7 +1119,9 @@ impl Settings {
         let key = format!("{provider}/{model_id}");
         let mut resolved = self.compaction;
         resolved.reserve_tokens = self.compaction_token_setting("reserveTokens", &key)?;
-        resolved.keep_recent_tokens = self.compaction_token_setting("keepRecentTokens", &key)?;
+        resolved.keep_recent_tokens = self
+            .compaction_token_setting("keepRecentTokens", &key)?
+            .unwrap_or(resolved.keep_recent_tokens);
         Ok(resolved)
     }
 
@@ -1126,20 +1129,22 @@ impl Settings {
         &self,
         field: &str,
         model_key: &str,
-    ) -> Result<u64, CompactionSettingsError> {
+    ) -> Result<Option<u64>, CompactionSettingsError> {
         let compaction = self.raw.get("compaction");
         let ordinary_path = format!("compaction.{field}");
         let ordinary = match compaction.and_then(|compaction| compaction.get(field)) {
-            Some(value) => non_negative_safe_integer(value, &ordinary_path)?,
+            Some(value) => Some(non_negative_safe_integer(value, &ordinary_path)?),
             None => {
                 let value = match field {
                     "reserveTokens" => self.compaction.reserve_tokens,
-                    "keepRecentTokens" => self.compaction.keep_recent_tokens,
+                    "keepRecentTokens" => Some(self.compaction.keep_recent_tokens),
                     _ => unreachable!("unknown compaction token field"),
                 };
                 // Preserve programmatic Settings changes while applying the
                 // same upper bound as file-backed ordinary values.
-                if value > MAX_SAFE_INTEGER {
+                if let Some(value) = value
+                    && value > MAX_SAFE_INTEGER
+                {
                     return Err(CompactionSettingsError::invalid(
                         &ordinary_path,
                         &serde_json::Value::from(value),
@@ -1167,7 +1172,7 @@ impl Settings {
             .and_then(|entry| entry.get(field))
             .map(|value| non_negative_safe_integer(value, &override_path))
             .transpose()?;
-        Ok(model_override.unwrap_or(ordinary))
+        Ok(model_override.or(ordinary))
     }
 
     /// `cacheRetention` setting as the provider hint for `StreamOptions`.
@@ -1377,26 +1382,42 @@ mod tests {
         let anthropic = settings
             .compaction_for_model("anthropic", "claude")
             .unwrap();
-        assert_eq!(anthropic.reserve_tokens, 4096);
+        assert_eq!(anthropic.reserve_tokens, Some(4096));
         assert_eq!(anthropic.keep_recent_tokens, 12000);
         assert!(!anthropic.enabled);
         assert!(!anthropic.goal_recitation);
 
         let openai = settings.compaction_for_model("openai", "gpt").unwrap();
-        assert_eq!(openai.reserve_tokens, 2048);
+        assert_eq!(openai.reserve_tokens, Some(2048));
         assert_eq!(openai.keep_recent_tokens, 3000);
 
         let ordinary = settings.compaction_for_model("other", "model").unwrap();
-        assert_eq!(ordinary.reserve_tokens, 8192);
+        assert_eq!(ordinary.reserve_tokens, Some(8192));
         assert_eq!(ordinary.keep_recent_tokens, 12000);
 
         let zero = settings.compaction_for_model("zero", "model").unwrap();
-        assert_eq!(zero.reserve_tokens, 0);
+        assert_eq!(zero.reserve_tokens, Some(0));
         assert_eq!(zero.keep_recent_tokens, 0);
 
         let case_sensitive = settings.compaction_for_model("OpenAI", "gpt").unwrap();
-        assert_eq!(case_sensitive.reserve_tokens, 8192);
+        assert_eq!(case_sensitive.reserve_tokens, Some(8192));
         assert_eq!(case_sensitive.keep_recent_tokens, 12000);
+    }
+
+    #[test]
+    fn compaction_default_reserve_scales_with_model_window() {
+        let settings = Settings::from_raw(serde_json::json!({}));
+        let resolved = settings.compaction_for_model("provider", "model").unwrap();
+        assert_eq!(resolved.reserve_tokens, None);
+        assert_eq!(resolved.reserve_tokens_for_window(1_048_576), 104_857);
+        assert_eq!(resolved.reserve_tokens_for_window(200_000), 20_000);
+
+        let explicit = Settings::from_raw(serde_json::json!({
+            "compaction": { "reserveTokens": 16_384 }
+        }));
+        let resolved = explicit.compaction_for_model("provider", "model").unwrap();
+        assert_eq!(resolved.reserve_tokens, Some(16_384));
+        assert_eq!(resolved.reserve_tokens_for_window(1_048_576), 16_384);
     }
 
     #[test]
@@ -1516,7 +1537,7 @@ mod tests {
             settings
                 .compaction_token_setting("reserveTokens", MODEL_KEY)
                 .unwrap(),
-            64
+            Some(64)
         );
         assert_eq!(
             settings
@@ -1542,17 +1563,17 @@ mod tests {
             }
         }));
         let resolved = settings.compaction_for_model("provider", "model").unwrap();
-        assert_eq!(resolved.reserve_tokens, 0);
+        assert_eq!(resolved.reserve_tokens, Some(0));
         assert_eq!(resolved.keep_recent_tokens, MAX_SAFE_INTEGER);
         let ordinary = settings.compaction_for_model("other", "model").unwrap();
-        assert_eq!(ordinary.reserve_tokens, MAX_SAFE_INTEGER);
+        assert_eq!(ordinary.reserve_tokens, Some(MAX_SAFE_INTEGER));
         assert_eq!(ordinary.keep_recent_tokens, 0);
 
         let settings = Settings::from_raw(serde_json::json!({
             "compaction": { "reserveTokens": 1.0, "keepRecentTokens": 1e3 }
         }));
         let resolved = settings.compaction_for_model("provider", "model").unwrap();
-        assert_eq!(resolved.reserve_tokens, 1);
+        assert_eq!(resolved.reserve_tokens, Some(1));
         assert_eq!(resolved.keep_recent_tokens, 1000);
     }
 

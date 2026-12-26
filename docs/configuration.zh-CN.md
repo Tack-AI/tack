@@ -37,11 +37,60 @@ Tack 从四级读取配置，**后加载的层级覆盖先加载的**（部分�
 | `backgroundAutoWake` | bool | `true` | 后台任务在 agent 空闲时完成：自动开一轮让 agent 读输出接着干（与 cron 触发同一模式）。设为 `false` 则只在 transcript 出通知，不自动唤醒 |
 | `httpIdleTimeoutMs` | number | — | HTTP 读空闲超时 |
 | `retry` | object | `{enabled:true, maxRetries:3, baseDelayMs:2000, maxAgentDelayMs:60000}` | 瞬态错误自动重试（`maxAgentDelayMs` 为单次退避上限） |
-| `compaction` | object | `{enabled:true, reserveTokens:…, keepRecentTokens:…, goalRecitation:true, minKeptTurns:2, modelOverrides:{}}` | 自动上下文压缩。`reserveTokens` 只控制何时触发 compaction；compaction 与 branch summary 请求使用当前模型的 `maxTokens` 输出上限（仅模型报告 0 时省略）。`modelOverrides` 以精确、区分大小写的 `provider/modelId` 为键，分别覆盖 `reserveTokens` / `keepRecentTokens`（0 合法；未写字段继承普通设置）；`enabled` 与其他行为仍是全局配置。普通设置和当前模型 override 的字段在读取时校验为 0..=2^53-1 的非负 safe integer；当前 entry 或字段非法会报错，其他模型的 override 不参与校验。`goalRecitation`：压缩后把摘要的 Goal/Next Steps 作为尾部用户消息复述进上下文（仅 LLM 侧副本，append-only 不破坏缓存）；`minKeptTurns`：压缩切点优先保留的最少轮数；如果该下限会导致无法压缩，或保留的 token 多于被摘要的 token，则自动放宽 |
+| `compaction` | object | `{enabled:true, reserveTokens:省略时为 contextWindow 的 10%, keepRecentTokens:20000, goalRecitation:true, minKeptTurns:2, modelOverrides:{}}` | 自动上下文压缩；阈值公式和示例见[自动压缩触发与预留空间](#自动压缩触发与预留空间)。`reserveTokens` 只控制何时触发 compaction，不是摘要输出预算。`modelOverrides` 以精确、区分大小写的 `provider/modelId` 为键，分别覆盖 `reserveTokens` / `keepRecentTokens`（0 合法；未写字段继承普通设置）；`enabled` 与其他行为仍是全局配置。普通设置和当前模型 override 的字段在读取时校验为 0..=2^53-1 的非负 safe integer；当前 entry 或字段非法会报错，其他模型的 override 不参与校验。`goalRecitation`：压缩后把摘要的 Goal/Next Steps 作为尾部用户消息复述进上下文（仅 LLM 侧副本，append-only 不破坏缓存）；`minKeptTurns`：压缩切点优先保留的最少轮数；如果该下限会导致无法压缩，或保留的 token 多于被摘要的 token，则自动放宽 |
 | `microcompact` | object | `{enabled:true, maxChars:20000, keepRecent:3, minSavingsChars:8000}` | 老超长 tool result 原地裁剪（全文落盘可回读）。`minSavingsChars`：总回收量低于该值不改写历史（保护提示缓存前缀）。`enabled:false` 会连带关闭下面三项历史优化 |
 | `maskDuplicateReads` | bool | `true` | 同一文件被 read 两次且内容逐字节一致时，把较早的结果替换为指针（较新副本仍在上下文中，零信息损失） |
 | `toolResultMaxChars` | number | `60000` | 任意 tool result（含最新几轮）的硬上限，超出截断并把全文落盘 `<id>.full.log`；`0` 关闭 |
 | `rulesMaxChars` | number | `40000` | 单个 AGENTS.md/CLAUDE.md 上下文文件的系统提示预算，超出截断并标注磁盘路径；`0` 不限 |
+
+### 自动压缩触发与预留空间
+
+`reserveTokens` 是自动阈值检查使用的预留空间，不是摘要输出预算。普通设置
+和当前模型 override 都未指定该字段时，Tack 预留 `contextWindow` 的 10%，
+即在上下文占用约 90% 时自动压缩。显式数字（包括 `0`）仍按固定 token 数
+生效。在每次 LLM 请求之前——包括同一轮中工具结果返回后的下一次请求——
+Tack 会估算即将发送的上下文，满足以下条件时先压缩：
+
+```text
+contextTokens > contextWindow - reserveTokens
+```
+
+比较使用严格大于。回复完成后，底部状态栏显示的百分比本身不会启动后台
+压缩；检查发生在下一次请求前。`compaction.enabled` 为 true 时，provider
+上下文溢出错误和可恢复的 length-stop 也可以独立于该阈值触发“压缩并重试”。
+使用 `/compact` 可以不等待阈值直接压缩；使用 `/context` 可以查看当前模型
+解析后的预留量、触发点和剩余 token。
+
+对于 `1,048,576` token 的上下文窗口，触发阈值如下：
+
+| `reserveTokens` | 必须超过的上下文 token 数 | 约占窗口比例 |
+|---:|---:|---:|
+| 省略（默认 10%；此处为 `104857`） | `943,719` | `90.00%` |
+| `65536` | `983,040` | `93.75%` |
+| `131072` | `917,504` | `87.50%` |
+
+例如，以下配置会在 `1,048,576` token 窗口中把自动触发点提前到约
+`87.50%`：
+
+```json
+{
+  "compaction": {
+    "reserveTokens": 131072,
+    "keepRecentTokens": 20000
+  }
+}
+```
+
+预留量越大，压缩发生得越早，为 provider 与本地 token 估算差异以及大型
+工具结果留下的空间也越多；代价是摘要更频繁，详细历史会更早被压缩。
+`keepRecentTokens` 控制压缩后保留多少最近历史，不改变触发点。
+
+Compaction 与 branch-summary 请求首先采用当前模型的 `maxTokens` 输出上限
+（模型报告 0 时省略）。OpenAI-compatible 和 Anthropic 等 API adapter 随后
+会根据估算的剩余上下文，连同安全余量一起钳制请求的输出上限。摘要输入只
+包含被选为摘要的历史，不包含保留的最近尾部；每个序列化工具结果还最多
+保留 2,000 字符。因此，`reserveTokens` 本身并不是摘要请求的可用空间。
+这些计算仍依赖本地 token 估算，所以接近满窗口时宜保留额外余量。
 
 ### 预算
 

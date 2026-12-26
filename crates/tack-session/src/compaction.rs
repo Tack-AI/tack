@@ -25,7 +25,10 @@ use crate::entry::SessionEntry;
 #[derive(Clone, Copy, Debug)]
 pub struct CompactionSettings {
     pub enabled: bool,
-    pub reserve_tokens: u64,
+    /// Explicit fixed trigger reserve. `None` scales the default reserve with
+    /// the active model's window instead of applying one small budget to every
+    /// context size.
+    pub reserve_tokens: Option<u64>,
     pub keep_recent_tokens: u64,
     /// Goal recitation: after a compaction, append the summary's
     /// "## Goal" / "## Next Steps" sections as a trailing user message
@@ -41,11 +44,19 @@ pub struct CompactionSettings {
 
 pub const DEFAULT_COMPACTION_SETTINGS: CompactionSettings = CompactionSettings {
     enabled: true,
-    reserve_tokens: 16384,
+    reserve_tokens: None,
     keep_recent_tokens: 20000,
     goal_recitation: true,
     min_kept_turns: 2,
 };
+
+impl CompactionSettings {
+    /// Resolve the fixed override, or reserve 10% when it is omitted so every
+    /// model gets the same approximately 90% trigger point.
+    pub fn reserve_tokens_for_window(&self, context_window: u64) -> u64 {
+        self.reserve_tokens.unwrap_or(context_window / 10)
+    }
+}
 
 // ============================================================================
 // Token estimation
@@ -236,7 +247,8 @@ pub fn should_compact(
     if !settings.enabled {
         return false;
     }
-    context_tokens > context_window.saturating_sub(settings.reserve_tokens)
+    let reserve_tokens = settings.reserve_tokens_for_window(context_window);
+    context_tokens > context_window.saturating_sub(reserve_tokens)
 }
 
 // ============================================================================
@@ -1482,7 +1494,7 @@ mod tests {
     fn cut_point_splits_history_from_kept_tail() {
         let settings = CompactionSettings {
             enabled: true,
-            reserve_tokens: 100,
+            reserve_tokens: Some(100),
             keep_recent_tokens: 1,
             goal_recitation: true,
             min_kept_turns: 0,
@@ -1503,7 +1515,7 @@ mod tests {
         // the last entry; min_kept_turns must pull the cut point back.
         let settings = CompactionSettings {
             enabled: true,
-            reserve_tokens: 100,
+            reserve_tokens: Some(100),
             keep_recent_tokens: 1,
             goal_recitation: true,
             min_kept_turns: 3,
@@ -1527,7 +1539,7 @@ mod tests {
         // an overflowing window) rather than suppress compaction forever.
         let settings = CompactionSettings {
             enabled: true,
-            reserve_tokens: 100,
+            reserve_tokens: Some(100),
             keep_recent_tokens: 1,
             goal_recitation: true,
             min_kept_turns: 50,
@@ -1548,7 +1560,7 @@ mod tests {
         // context larger than the history being summarized.
         let settings = CompactionSettings {
             enabled: true,
-            reserve_tokens: 100,
+            reserve_tokens: Some(100),
             keep_recent_tokens: 100,
             goal_recitation: true,
             min_kept_turns: 2,
@@ -1642,7 +1654,7 @@ mod tests {
     fn compaction_uses_context_edited_projection() {
         let settings = CompactionSettings {
             enabled: true,
-            reserve_tokens: 100,
+            reserve_tokens: Some(100),
             keep_recent_tokens: 1,
             goal_recitation: true,
             min_kept_turns: 0,
@@ -1798,7 +1810,7 @@ mod tests {
             ];
             let settings = CompactionSettings {
                 enabled: true,
-                reserve_tokens: 100,
+                reserve_tokens: Some(100),
                 keep_recent_tokens: 1,
                 goal_recitation: true,
                 min_kept_turns: 0,
@@ -1858,7 +1870,7 @@ mod tests {
         ];
         let settings = CompactionSettings {
             enabled: true,
-            reserve_tokens: 100,
+            reserve_tokens: Some(100),
             keep_recent_tokens: 1,
             goal_recitation: true,
             min_kept_turns: 0,
@@ -1904,7 +1916,7 @@ mod tests {
 
         let settings = CompactionSettings {
             enabled: true,
-            reserve_tokens: 100,
+            reserve_tokens: Some(100),
             keep_recent_tokens: 1000,
             goal_recitation: true,
             min_kept_turns: 0,

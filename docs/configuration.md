@@ -43,11 +43,69 @@ Special merge rules (**not** simple last-wins):
 | `backgroundAutoWake` | bool | `true` | Background task finishes while the agent is idle: automatically starts a turn so the agent reads the output and keeps working (same mode as cron triggers). Set to `false` to only post a transcript notification without auto-waking |
 | `httpIdleTimeoutMs` | number | — | HTTP read idle timeout |
 | `retry` | object | `{enabled:true, maxRetries:3, baseDelayMs:2000, maxAgentDelayMs:60000}` | Automatic retry of transient errors (`maxAgentDelayMs` is the per-backoff cap) |
-| `compaction` | object | `{enabled:true, reserveTokens:…, keepRecentTokens:…, goalRecitation:true, minKeptTurns:2, modelOverrides:{}}` | Automatic context compaction. `reserveTokens` only controls when compaction starts; compaction and branch-summary requests use the active model's `maxTokens` output limit (omitted only when the model reports 0). `modelOverrides` maps an exact, case-sensitive `provider/modelId` to per-field `reserveTokens` / `keepRecentTokens` overrides (zero is valid; omitted fields inherit the ordinary setting); `enabled` and other behavior stay global. Ordinary and active-model override values are validated lazily as non-negative safe integers (0..=2^53-1); malformed active entries or values are errors, while unrelated model overrides are not read. `goalRecitation`: after compaction, recite the summary's Goal/Next Steps back into context as a trailing user message (LLM-side copy only, append-only so the cache is not broken); `minKeptTurns`: preferred minimum turns for the compaction cut point; the floor is relaxed when it would suppress compaction or retain more tokens than are summarized |
+| `compaction` | object | `{enabled:true, reserveTokens:10% of contextWindow when omitted, keepRecentTokens:20000, goalRecitation:true, minKeptTurns:2, modelOverrides:{}}` | Automatic context compaction; see [Context compaction triggers and headroom](#context-compaction-triggers-and-headroom) for the threshold formula and examples. `reserveTokens` only controls when compaction starts; it is not a summary-output budget. `modelOverrides` maps an exact, case-sensitive `provider/modelId` to per-field `reserveTokens` / `keepRecentTokens` overrides (zero is valid; omitted fields inherit the ordinary setting); `enabled` and other behavior stay global. Ordinary and active-model override values are validated lazily as non-negative safe integers (0..=2^53-1); malformed active entries or values are errors, while unrelated model overrides are not read. `goalRecitation`: after compaction, recite the summary's Goal/Next Steps back into context as a trailing user message (LLM-side copy only, append-only so the cache is not broken); `minKeptTurns`: preferred minimum turns for the compaction cut point; the floor is relaxed when it would suppress compaction or retain more tokens than are summarized |
 | `microcompact` | object | `{enabled:true, maxChars:20000, keepRecent:3, minSavingsChars:8000}` | In-place trimming of old overlong tool results (full text persisted to disk for later re-reads). `minSavingsChars`: if total reclaimed bytes are below this, history is not rewritten (protects the prompt-cache prefix). `enabled:false` also disables the three history optimizations below |
 | `maskDuplicateReads` | bool | `true` | When the same file is read twice with byte-identical content, replaces the earlier result with a pointer (the newer copy stays in context; zero information loss) |
 | `toolResultMaxChars` | number | `60000` | Hard cap for any tool result (including the most recent turns); excess is truncated and the full text persisted to `<id>.full.log`; `0` disables |
 | `rulesMaxChars` | number | `40000` | System-prompt budget for a single AGENTS.md/CLAUDE.md context file; excess is truncated and annotated with the on-disk path; `0` means unlimited |
+
+### Context compaction triggers and headroom
+
+`reserveTokens` is the headroom used by the automatic threshold check; it is
+not a summary-output budget. When neither the ordinary setting nor the active
+model override specifies it, Tack reserves 10% of `contextWindow`, so automatic
+compaction starts at about 90% occupancy. An explicit numeric value —
+including `0` — uses that fixed token count instead. Before every LLM request
+— including another request in the same run after tool results arrive — Tack
+estimates the outbound context and compacts it first when:
+
+```text
+contextTokens > contextWindow - reserveTokens
+```
+
+The comparison is strict. A percentage shown in the footer after a completed
+reply does not start background compaction by itself; the check runs before
+the next request. Provider context-overflow errors and recoverable length
+stops can also trigger compact-and-retry when `compaction.enabled` is true,
+independently of this threshold. Use `/compact` to compact without waiting
+for the threshold, and `/context` to inspect the active model's resolved
+reserve, trigger point, and remaining tokens.
+
+For a `1,048,576`-token window, the threshold is:
+
+| `reserveTokens` | Context tokens that must be exceeded | Approximate window occupancy |
+|---:|---:|---:|
+| Omitted (10% default; `104857` here) | `943,719` | `90.00%` |
+| `65536` | `983,040` | `93.75%` |
+| `131072` | `917,504` | `87.50%` |
+
+For example, this moves the automatic trigger to about `87.50%` on a
+`1,048,576`-token window:
+
+```json
+{
+  "compaction": {
+    "reserveTokens": 131072,
+    "keepRecentTokens": 20000
+  }
+}
+```
+
+A larger reserve compacts earlier and leaves more room for provider/local
+token-estimation differences and large tool results, at the cost of more
+frequent summarization and earlier loss of detailed history.
+`keepRecentTokens` controls how much recent history is retained after
+compaction; it does not change the trigger.
+
+Compaction and branch-summary requests start with the active model's
+`maxTokens` output limit (omitted when the model reports 0). API adapters
+such as OpenAI-compatible and Anthropic then clamp the requested output limit
+to the estimated remaining context with a safety margin. The summarization
+input contains only the history selected for summarization, not the retained
+recent tail; each serialized tool result is also capped at 2,000 characters.
+Consequently, `reserveTokens` is not itself the space available to the summary
+request. These calculations still rely on local token estimates, so extra
+headroom is prudent near a full window.
 
 ### Budgets
 
