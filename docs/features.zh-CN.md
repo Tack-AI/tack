@@ -237,7 +237,13 @@ TUI 有任务列表时，子代理会拿到同一个 `todo` 工具、共享**同
 - `maxConcurrent`：同时运行的子代理循环数上限（信号量），并行批次 + 后台子代理共用；超出的排队等待（可取消）。
 - `budgetTokens`：本次会话所有子代理（含 fire-and-forget 后台）累计 token 用量上限，超限后新的 `subagent` 调用直接报错。子代理不写会话文件，全局 `tokenBudget` 钩子看不到它们的用量，所以需要这份独立账本；工具结果带 `usageTokens`/`budgetTokensUsed` 让父代理感知委派成本。
 
-两个键都是 `0` = 不限（默认）。
+`maxConcurrent` 默认为 `4`（设为 `0` 表示不限）；`budgetTokens` 默认为 `0`（不限）。
+
+### 子代理的 LSP 与沙箱行为
+
+- **同一 checkout 的子代理共享会话的语言服务器管理器**：`features.lsp`、`lspEditFeedback`、`lspServers` 与工作区根目录全部生效；`edit`/`write` 复用会话里同一个语言服务器，而不是每个子代理各拉一个 `rust-analyzer`（N 个并行子代理不再等于 N 个几 GB 的索引器加各自的 `cargo check`）。同一语言的首次并发请求会串行化启动，确保只拉起一个 server 进程。
+- **worktree 隔离的子代理不自动跑编辑后诊断**：它们拿到 root 指向自己 worktree 的管理器（`rootUri`/`workspaceFolders` 对应 worktree 而非主 checkout），并关闭 edit/write 自动诊断。`features.lsp` 开启时仍可显式调用 `lsp` 工具按需启动 server，子代理结束时随之退出。
+- **子代理的 bash 继承会话 OS 沙箱**（`sandbox`、`sandboxNetwork`、进程数/内存限额），主可写根指向子代理自己的 checkout，并保留 `additionalDirs`。
 
 ### 插件继承
 

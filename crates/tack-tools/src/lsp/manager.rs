@@ -185,6 +185,16 @@ pub struct LspManager {
     /// sent as workspaceFolders at initialize so servers resolve cross-root
     /// dependencies (multi-root sessions).
     roots: Vec<PathBuf>,
+    /// Per-handle `edit_feedback` override. Lives outside `inner` so a
+    /// cloned handle can disable automatic post-edit feedback without
+    /// flipping it for every other handle sharing the same live clients.
+    edit_feedback_override: Option<bool>,
+    /// Per-extension spawn serialization. `inner` is a `std` mutex so it
+    /// cannot be held across `LspClient::spawn(...).await`; without these
+    /// locks N concurrent cache misses on `.rs` all spawn a server process
+    /// before the first one lands in `clients` (N-1 get killed on insert,
+    /// after paying full indexing + proc-macro/flycheck startup cost).
+    spawn_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
 }
 
 impl std::fmt::Debug for LspManager {
@@ -218,7 +228,43 @@ impl LspManager {
                 edit_feedback: true,
             })),
             roots,
+            edit_feedback_override: None,
+            spawn_locks: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Per-handle override for edit/write diagnostics feedback. Unlike
+    /// [`Self::set_edit_feedback`] (which mutates the shared registry), this
+    /// only affects handles cloned from the returned value.
+    pub fn with_edit_feedback(mut self, enabled: bool) -> Self {
+        self.edit_feedback_override = Some(enabled);
+        self
+    }
+
+    /// Workspace roots passed to spawned language servers.
+    pub fn roots(&self) -> &[PathBuf] {
+        &self.roots
+    }
+
+    /// Whether LSP is disabled entirely (`features.lsp: false`).
+    pub fn is_disabled(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .disabled
+    }
+
+    /// Effective extension → server table and `disabled` flag, so a scoped
+    /// manager (e.g. rooted at an isolated worktree) can mirror a session
+    /// manager's configuration.
+    pub fn server_config(&self) -> (HashMap<String, ServerSpec>, bool) {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        (inner.servers.clone(), inner.disabled)
+    }
+
+    /// Whether two handles share the same live client/server registry.
+    pub fn shares_clients_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
     }
 
     /// Override/extend the extension → server table (settings `lspServers`).
@@ -289,8 +335,19 @@ impl LspManager {
     pub async fn client_for(&self, path: &Path) -> Option<Arc<LspClient>> {
         let ext = path.extension()?.to_string_lossy().to_lowercase();
         let spec = self.spec_for(path)?;
+        let ext_lock = {
+            let mut locks = self.spawn_locks.lock().unwrap_or_else(|e| e.into_inner());
+            locks
+                .entry(ext.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+        let _spawn_guard = ext_lock.lock().await;
         {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.disabled {
+                return None;
+            }
             if let Some(client) = inner.clients.get(&ext)
                 && client.is_alive()
             {
@@ -445,7 +502,10 @@ pub async fn post_edit_summary(manager: &LspManager, path: &Path) -> Option<Stri
     // has no server.
     {
         let inner = manager.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if !inner.edit_feedback || inner.disabled {
+        let edit_feedback = manager
+            .edit_feedback_override
+            .unwrap_or(inner.edit_feedback);
+        if !edit_feedback || inner.disabled {
             return None;
         }
     }
@@ -1163,6 +1223,119 @@ mod tests {
         assert!(manager.client_for(Path::new("foo.zzz")).await.is_none());
         // Second call hits the failed cache (no spawn attempt).
         assert!(manager.client_for(Path::new("foo.zzz")).await.is_none());
+    }
+
+    /// `with_edit_feedback` overrides feedback per handle without touching
+    /// `inner.edit_feedback`: disabling feedback on a child handle must
+    /// neither spawn a server nor disable feedback on the parent handle.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn per_handle_edit_feedback_override_is_isolated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let file = root.join("lib.rs");
+        std::fs::write(&file, "fn a() {}\n").unwrap();
+        let make_manager = |marker: &Path| {
+            let m = LspManager::new(root.to_path_buf());
+            m.configure(
+                HashMap::from([(
+                    "rs".to_string(),
+                    ServerSpec {
+                        // Touches the marker then exits: EOF fails initialize
+                        // immediately instead of waiting on the 60s timeout.
+                        command: "sh".to_string(),
+                        args: vec!["-c".to_string(), format!("touch '{}'", marker.display())],
+                    },
+                )]),
+                false,
+            );
+            m
+        };
+
+        // Child disables feedback on its handle; parent keeps feedback on.
+        let marker_a = root.join("spawned-a");
+        let parent = make_manager(&marker_a);
+        let child = parent.clone().with_edit_feedback(false);
+        assert!(child.shares_clients_with(&parent));
+        assert_eq!(child.roots(), [root.to_path_buf()].as_slice());
+        assert!(post_edit_summary(&child, &file).await.is_none());
+        assert!(!marker_a.exists(), "child must not spawn an LSP server");
+        assert!(post_edit_summary(&parent, &file).await.is_none());
+        assert!(marker_a.exists(), "parent still attempts feedback spawn");
+
+        // Reverse: parent disables feedback globally, child opts back in.
+        let marker_b = root.join("spawned-b");
+        let parent_b = make_manager(&marker_b);
+        parent_b.set_edit_feedback(false);
+        let child_b = parent_b.clone().with_edit_feedback(true);
+        assert!(post_edit_summary(&parent_b, &file).await.is_none());
+        assert!(!marker_b.exists(), "disabled parent must not spawn");
+        assert!(post_edit_summary(&child_b, &file).await.is_none());
+        assert!(marker_b.exists(), "child override still attempts spawn");
+
+        let (servers, disabled) = child_b.server_config();
+        assert!(!disabled);
+        assert!(servers.contains_key("rs"));
+        child_b.configure(HashMap::new(), true);
+        assert!(child_b.is_disabled());
+    }
+
+    /// Concurrent cache misses for the same extension must only spawn ONE
+    /// server process, and all callers must share that same client.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn concurrent_client_for_spawns_one_server_per_extension() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let file = root.join("lib.rs");
+        std::fs::write(&file, "fn a() {}\n").unwrap();
+        let count_file = root.join("spawn-count");
+        // Minimal LSP server: count launch, answer initialize (id 1), then
+        // drain stdin until EOF. `sleep 0.2` widens the spawn window so an
+        // unlocked client_for would reliably double-spawn.
+        let script = root.join("fake-lsp.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho x >> '{}'\nsleep 0.2\nprintf 'Content-Length: 53\\r\\n\\r\\n{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"capabilities\":{{}}}}}}'\ncat >/dev/null\n",
+                count_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let manager = LspManager::new(root.to_path_buf());
+        manager.configure(
+            HashMap::from([(
+                "rs".to_string(),
+                ServerSpec {
+                    command: script.to_string_lossy().to_string(),
+                    args: Vec::new(),
+                },
+            )]),
+            false,
+        );
+
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let m = manager.clone();
+            let f = file.clone();
+            handles.push(tokio::spawn(async move { m.client_for(&f).await }));
+        }
+        let mut clients = Vec::new();
+        for h in handles {
+            clients.push(h.await.unwrap().expect("server starts"));
+        }
+        for c in &clients[1..] {
+            assert!(Arc::ptr_eq(&clients[0], c), "all callers share one client");
+        }
+        let count = std::fs::read_to_string(&count_file)
+            .unwrap()
+            .lines()
+            .count();
+        assert_eq!(count, 1, "only one server process spawned");
     }
 
     /// Live smoke test against a real rust-analyzer. Run with:

@@ -181,6 +181,15 @@ pub struct SubagentTool {
     /// parallel subagents share one task board with the parent (only
     /// surfaces that have a task board — currently the TUI — pass one).
     todo_state: Option<Arc<tokio::sync::Mutex<tack_tools::todo::TodoState>>>,
+    /// Parent session's `LspManager` (built from `lspServers`, `lspEditFeedback`,
+    /// `features.lsp`, workspace roots). Same-checkout children share it so N
+    /// parallel subagents edit against ONE `rust-analyzer` instead of N private
+    /// ones; worktree children get a worktree-rooted manager with automatic
+    /// post-edit feedback off.
+    lsp: Option<tack_tools::lsp::LspManager>,
+    /// Session OS sandbox policy (settings `sandbox`); inherited by child bash
+    /// with the primary writable root rebased to the child's checkout.
+    sandbox: Option<tack_tools::sandbox::SandboxSpec>,
 }
 
 /// Progress callback for background sub-agents (tool activity lines).
@@ -210,6 +219,8 @@ impl Clone for SubagentTool {
             extension_tools: self.extension_tools.clone(),
             agent_dir: self.agent_dir.clone(),
             todo_state: self.todo_state.clone(),
+            lsp: self.lsp.clone(),
+            sandbox: self.sandbox.clone(),
         }
     }
 }
@@ -242,6 +253,8 @@ impl SubagentTool {
             extension_tools: Vec::new(),
             agent_dir: None,
             todo_state: None,
+            lsp: None,
+            sandbox: None,
         }
     }
 
@@ -353,6 +366,19 @@ impl SubagentTool {
         self
     }
 
+    /// Share the parent session's `LspManager` so children reuse the session's
+    /// language servers and honor `lspEditFeedback`/`lspServers`/`features.lsp`.
+    pub fn with_lsp(mut self, lsp: tack_tools::lsp::LspManager) -> Self {
+        self.lsp = Some(lsp);
+        self
+    }
+
+    /// Inherit the session's OS sandbox policy (settings `sandbox`).
+    pub fn with_sandbox(mut self, spec: Option<tack_tools::sandbox::SandboxSpec>) -> Self {
+        self.sandbox = spec;
+        self
+    }
+
     /// Share the parent session's todo list with the child (`todo` tool).
     pub fn with_todo_state(
         mut self,
@@ -399,6 +425,99 @@ impl SubagentTool {
     pub(crate) fn with_shared_limits(mut self, limits: Arc<SubagentLimits>) -> Self {
         self.limits = limits;
         self
+    }
+
+    /// Shared `ToolServices` for a child loop: inherits the session's LSP
+    /// policy and OS sandbox, rebased to `child_cwd`.
+    fn child_services_base(
+        &self,
+        child_cwd: &std::path::Path,
+        worktree_isolated: bool,
+    ) -> tack_tools::ToolServices {
+        let services = tack_tools::default_services(child_cwd.to_path_buf())
+            .with_lsp(self.child_lsp(child_cwd, worktree_isolated))
+            .with_background_tasks_enabled(self.features.background_tasks)
+            .with_memory_dir(self.memory_dir_override.clone());
+        match self.child_sandbox(child_cwd) {
+            Some(spec) => services.with_sandbox(spec),
+            None => services,
+        }
+    }
+
+    /// Language-server manager for a child loop. Spawning one `rust-analyzer`
+    /// per subagent via edit/write post-edit diagnostics exhausted memory on a
+    /// 48 GB host (10 parallel subagents → 10 full workspace indexers plus
+    /// flycheck `cargo check` processes, on top of their own builds).
+    fn child_lsp(
+        &self,
+        child_cwd: &std::path::Path,
+        worktree_isolated: bool,
+    ) -> tack_tools::lsp::LspManager {
+        // Explicit child `features.lsp=false` always yields a disabled
+        // manager, even if a caller attached an enabled session manager.
+        if !self.features.lsp {
+            let (servers, _) = self
+                .lsp
+                .as_ref()
+                .map(|p| p.server_config())
+                .unwrap_or_default();
+            let lsp = tack_tools::lsp::LspManager::new(child_cwd.to_path_buf());
+            lsp.configure(servers, true);
+            return lsp.with_edit_feedback(false);
+        }
+        if let Some(parent) = &self.lsp {
+            // Same checkout: share the session manager verbatim (one live
+            // server per language, parent's `lspEditFeedback`/`features.lsp`
+            // apply). Never shares a main-checkout server with a worktree:
+            // its rootUri and open buffers belong to different revisions.
+            if !worktree_isolated && parent.roots().iter().any(|r| Self::same_dir(r, child_cwd)) {
+                return parent.clone();
+            }
+            let (servers, parent_disabled) = parent.server_config();
+            let lsp = tack_tools::lsp::LspManager::new(child_cwd.to_path_buf());
+            lsp.configure(servers, parent_disabled);
+            // Worktree children may still call the `lsp` tool explicitly on
+            // demand, but `edit`/`write` must not spawn and hold a multi-GB
+            // server per subagent for its whole lifetime.
+            return lsp.with_edit_feedback(false);
+        }
+        // Bare `SubagentTool::new` without a session manager: explicit `lsp`
+        // calls allowed per `features.lsp`, edit feedback off.
+        let lsp = tack_tools::lsp::LspManager::new(child_cwd.to_path_buf());
+        lsp.configure(std::collections::HashMap::new(), false);
+        lsp.with_edit_feedback(false)
+    }
+
+    /// Sandbox policy for a child loop: same network/limits settings as the
+    /// parent session, with primary writable root rebased to `child_cwd` (a
+    /// worktree child must write its own checkout, not the parent's).
+    fn child_sandbox(
+        &self,
+        child_cwd: &std::path::Path,
+    ) -> Option<tack_tools::sandbox::SandboxSpec> {
+        self.sandbox.as_ref().map(|base| {
+            let mut spec = base.clone();
+            // `Settings::sandbox_spec` puts the session cwd at index 0 and
+            // `additionalDirs` after it; keep the extra writable roots.
+            let mut writable = vec![child_cwd.to_path_buf()];
+            for path in base.writable.iter().skip(1) {
+                if !writable.contains(path) {
+                    writable.push(path.clone());
+                }
+            }
+            spec.writable = writable;
+            spec
+        })
+    }
+
+    fn same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
+        if a == b {
+            return true;
+        }
+        match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        }
     }
 }
 
@@ -914,9 +1033,7 @@ impl SubagentTool {
         // Child tool set: standard coding tools (subagent excluded by
         // construction), narrowed to the agent's whitelist when defined and
         // to the parent's feature flags.
-        let services = tack_tools::default_services(child_cwd.clone())
-            .with_background_tasks_enabled(self.features.background_tasks)
-            .with_memory_dir(self.memory_dir_override.clone());
+        let services = self.child_services_base(&child_cwd, worktree.is_some());
         // A worktree sharing the parent's CARGO_TARGET_DIR races on build
         // fingerprints: two worktrees building different versions of a
         // common crate poison each other's rmeta (observed as phantom
@@ -2278,6 +2395,160 @@ mod tests {
         crate::worktrees::discard(&agent_dir, &repo, &branch)
             .await
             .unwrap();
+    }
+
+    /// Same-checkout subagents share the session `LspManager` (one server
+    /// process instead of N per-subagent `rust-analyzer`s), worktree
+    /// subagents never auto-spawn one on `edit`/`write`, and `features.lsp` /
+    /// `lspEditFeedback` settings are honored in both shapes.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn child_lsp_shares_session_server_and_bounds_worktree_fanout() {
+        use std::collections::HashMap;
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let wt = tmp.path().join("worktree");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(repo.join("lib.rs"), "fn a() {}\n").unwrap();
+        std::fs::write(wt.join("lib.rs"), "fn b() {}\n").unwrap();
+
+        let make_parent = |root: &std::path::Path,
+                           edit_feedback: bool,
+                           marker: &std::path::Path,
+                           disabled: bool| {
+            let m = tack_tools::lsp::LspManager::new(root.to_path_buf());
+            m.configure(
+                HashMap::from([(
+                    "rs".to_string(),
+                    tack_tools::lsp::ServerSpec {
+                        command: "sh".to_string(),
+                        args: vec!["-c".to_string(), format!("touch '{}'", marker.display())],
+                    },
+                )]),
+                disabled,
+            );
+            m.set_edit_feedback(edit_feedback);
+            m
+        };
+
+        // Same checkout: every subagent handle shares the parent's registry.
+        let marker_main = tmp.path().join("spawned-main");
+        let parent = make_parent(&repo, true, &marker_main, false);
+        let t1 = make_tool(super::subagent_tool_test_support::done_event("ok", 0))
+            .with_cwd(repo.clone())
+            .with_features(crate::settings::FeatureFlags::default())
+            .with_lsp(parent.clone());
+        let t2 = t1.clone();
+        let s1 = t1.child_services_base(&repo, false);
+        let s2 = t2.child_services_base(&repo, false);
+        assert!(s1.lsp.shares_clients_with(&parent));
+        assert!(s2.lsp.shares_clients_with(&s1.lsp));
+
+        // lspEditFeedback=false on the session manager suppresses spawn on
+        // shared handles too (regression: default_services ignored it).
+        let parent_quiet = make_parent(&repo, false, &marker_main, false);
+        let t_quiet = make_tool(super::subagent_tool_test_support::done_event("ok", 0))
+            .with_cwd(repo.clone())
+            .with_lsp(parent_quiet.clone());
+        let s_quiet = t_quiet.child_services_base(&repo, false);
+        assert!(s_quiet.lsp.shares_clients_with(&parent_quiet));
+        assert!(
+            tack_tools::lsp::post_edit_summary(&s_quiet.lsp, &repo.join("lib.rs"))
+                .await
+                .is_none()
+        );
+        assert!(!marker_main.exists());
+
+        // Worktree child: rooted at its own checkout, explicit `lsp` tool
+        // calls stay allowed, but edit/write feedback never spawns a server.
+        let marker_wt = tmp.path().join("spawned-wt");
+        let parent_for_wt = make_parent(&repo, true, &marker_wt, false);
+        let t_wt = make_tool(super::subagent_tool_test_support::done_event("ok", 0))
+            .with_cwd(repo.clone())
+            .with_features(crate::settings::FeatureFlags::default())
+            .with_lsp(parent_for_wt.clone());
+        let s_wt = t_wt.child_services_base(&wt, true);
+        assert!(!s_wt.lsp.shares_clients_with(&parent_for_wt));
+        assert_eq!(s_wt.lsp.roots(), std::slice::from_ref(&wt));
+        assert!(!s_wt.lsp.is_disabled());
+        assert!(
+            tack_tools::lsp::post_edit_summary(&s_wt.lsp, &wt.join("lib.rs"))
+                .await
+                .is_none()
+        );
+        assert!(!marker_wt.exists(), "worktree edit must not spawn a server");
+
+        // features.lsp=false disables LSP in children even though subagent
+        // `default_services` used to hardcode disabled=false.
+        let no_lsp_features = crate::settings::FeatureFlags {
+            lsp: false,
+            ..Default::default()
+        };
+        let t_no_lsp = make_tool(super::subagent_tool_test_support::done_event("ok", 0))
+            .with_cwd(repo.clone())
+            .with_features(no_lsp_features.clone())
+            .with_lsp(parent_for_wt.clone());
+        assert!(t_no_lsp.child_lsp(&wt, true).is_disabled());
+        assert!(t_no_lsp.child_lsp(&repo, false).is_disabled());
+        let t_bare_no_lsp = make_tool(super::subagent_tool_test_support::done_event("ok", 0))
+            .with_features(no_lsp_features);
+        assert!(t_bare_no_lsp.child_lsp(&repo, false).is_disabled());
+
+        // Session manager disabled (features.lsp=false from lsp_manager)
+        // also propagates to worktree children.
+        let parent_disabled = make_parent(&repo, true, &marker_wt, true);
+        let t_pd = make_tool(super::subagent_tool_test_support::done_event("ok", 0))
+            .with_lsp(parent_disabled);
+        assert!(t_pd.child_lsp(&wt, true).is_disabled());
+        assert!(t_pd.child_lsp(&repo, false).is_disabled());
+        assert!(!marker_wt.exists());
+    }
+
+    #[test]
+    fn child_sandbox_rebases_writable_root_to_child_checkout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let wt = tmp.path().join("worktree");
+        let extra = tmp.path().join("extra");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::create_dir_all(&extra).unwrap();
+
+        let settings = crate::settings::Settings::from_raw(json!({
+            "sandbox": true,
+            "sandboxNetwork": false,
+            "sandboxMaxMemoryMb": 4096,
+            "additionalDirs": [extra.to_string_lossy()],
+        }));
+        let base = settings.sandbox_spec(&repo).unwrap();
+        let tool = make_tool(super::subagent_tool_test_support::done_event("ok", 0))
+            .with_sandbox(Some(base));
+
+        let same = tool.child_sandbox(&repo).unwrap();
+        assert_eq!(same.writable[0], repo);
+        assert!(same.writable.contains(&extra));
+        assert!(!same.network);
+        assert_eq!(same.max_memory_mb, Some(4096));
+
+        let isolated = tool.child_sandbox(&wt).unwrap();
+        assert_eq!(isolated.writable[0], wt);
+        assert!(
+            !isolated.writable.contains(&repo),
+            "worktree sandbox must not allow writing the parent checkout"
+        );
+        assert!(isolated.writable.contains(&extra));
+        assert!(!isolated.network);
+        assert_eq!(isolated.max_memory_mb, Some(4096));
+
+        // services carry the sandbox (BashTool reads services.sandbox).
+        let services = tool.child_services_base(&wt, true);
+        assert!(services.sandbox.is_some());
+
+        // Explicitly disabled session sandbox stays off for children.
+        let off =
+            make_tool(super::subagent_tool_test_support::done_event("ok", 0)).with_sandbox(None);
+        assert!(off.child_sandbox(&repo).is_none());
     }
 }
 

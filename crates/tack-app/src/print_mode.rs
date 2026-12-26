@@ -530,6 +530,8 @@ pub async fn run_print(options: PrintOptions) -> Result<i32> {
                 crate::project_trust::is_trusted(&options.cwd, &agent_dir),
             ))
             .with_cwd(options.cwd.clone())
+            .with_lsp(services.lsp.clone())
+            .with_sandbox(settings.sandbox_spec(&options.cwd))
             .with_agent_dir(agent_dir.clone())
             .with_features(settings.features.clone())
             .with_deny_rules(deny_rules.clone())

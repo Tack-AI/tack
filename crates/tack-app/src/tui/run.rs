@@ -815,6 +815,8 @@ impl TuiApp {
                 self.auth.clone(),
             )
             .with_cwd(self.cwd.clone())
+            .with_lsp(self.lsp.clone())
+            .with_sandbox(self.settings.sandbox_spec(&self.cwd))
             .with_agents(crate::agents::load_agents(
                 &self.cwd,
                 &self.agent_dir,

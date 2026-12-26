@@ -129,6 +129,8 @@ pub(crate) async fn prepare_prompt(
                 crate::project_trust::is_trusted(&cwd, &agent_dir),
             ))
             .with_cwd(cwd.clone())
+            .with_lsp(services.lsp.clone())
+            .with_sandbox(settings.sandbox_spec(&cwd))
             .with_agent_dir(agent_dir.clone())
             .with_features(settings.features.clone())
             .with_deny_rules(deny_rules)

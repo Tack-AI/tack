@@ -114,7 +114,7 @@ headroom is prudent near a full window.
 | `tokenBudget` | number | — | Total session token budget |
 | `tokenBudgetAction` | string | `"warn"` | Over-budget action: `warn` (TUI warning) \| `pause` (stop the run at a turn boundary) \| `downgrade` (switch to a cheaper model) |
 | `budgetDowngradeModel` | string | last entry of fallbackModels | Downgrade target model ("provider/id") |
-| `subagents.maxConcurrent` | number | `0` (unlimited) | Subagent concurrency cap: shared semaphore over simultaneously running subagent loops; excess waits in queue |
+| `subagents.maxConcurrent` | number | `4` | Subagent concurrency cap: shared semaphore over simultaneously running subagent loops; excess waits in queue (`0` = unlimited) |
 | `subagents.budgetTokens` | number | `0` (unlimited) | Shared subagent token budget: cap on cumulative usage of all subagents this session (including background ones); new subagent calls are rejected past the limit (subagents don't land in the session file, so budget hooks can't see their usage — hence the separate control) |
 | `subagents.inheritPlugins` | string | `"hooks"` | Which plugin surfaces subagent child loops inherit: `none` (built-in tools + deny rules only) \| `hooks` (plugin hook bridges — beforeToolCall interception, context transform, result patching — follow the child, closing the guardrail bypass) \| `full` (hooks + plugin tools; agent-definition `tools` whitelists still narrow the combined set). Layered like any settings key, so managed settings can pin it |
 
@@ -142,7 +142,7 @@ Legacy key mapping: `lspDisabled: true` ≡ `features.lsp: false`;
 | Key | Type | Default | Notes |
 |---|---|---|---|
 | `lspServers` | object | built-in table | Extension → server override: `{"rs": "rust-analyzer", "ts": {"command": "typescript-language-server", "args": ["--stdio"]}}` |
-| `lspEditFeedback` | bool | `true` | Attach a diagnostics summary to edit/write results |
+| `lspEditFeedback` | bool | `true` | Attach a diagnostics summary to edit/write results. Same-checkout subagents share the session language server and this setting; worktree subagents never auto-run post-edit diagnostics (their `lsp` tool still works on demand when `features.lsp` is enabled) |
 
 Built-in server probing: `rs`→rust-analyzer, `ts/tsx/js/jsx/mts/cts/mjs/cjs`→typescript-language-server --stdio, `py/pyi`→pyright-langserver --stdio, `go`→gopls, `c/h/cpp/cc/cxx/hpp/hh`→clangd. Extensions whose binary is not on PATH are silently disabled (visible in `tack doctor`).
 
@@ -184,7 +184,11 @@ warning.
 
 **Writable set** = main cwd + every directory from
 `additionalDirs`/`--add-dir` + built-in allowances (macOS/Linux: `/tmp`,
-`/private/tmp`, `/private/var/folders`, `/dev`). Writes outside the set
+`/private/tmp`, `/private/var/folders`, `/dev`). Subagent bash inherits this
+sandbox policy too: its primary writable root is the subagent's working
+directory (the main checkout, or its own worktree for `isolation: "worktree"`
+subagents — worktree subagents cannot write the main checkout via bash),
+while `additionalDirs` entries are kept. Writes outside the set
 fail with EPERM inside the sandbox; the output includes a hint listing the
 current writable roots.
 

@@ -364,7 +364,26 @@ last parent-side todo result.
   tool result carries `usageTokens`/`budgetTokensUsed` so the parent agent is
   aware of delegation cost.
 
-Both keys are `0` = unlimited (default).
+`maxConcurrent` defaults to `4` (set `0` for unlimited); `budgetTokens`
+defaults to `0` (unlimited).
+
+### LSP and sandbox behavior in subagents
+
+- **Same-checkout subagents share the session's language server manager**:
+  `features.lsp`, `lspEditFeedback`, `lspServers` and workspace roots all
+  apply, and `edit`/`write` reuse the session's live server instead of each
+  subagent spawning its own `rust-analyzer` (N parallel subagents no longer
+  mean N multi-GB indexers plus their `cargo check` flychecks). Concurrent
+  first-time requests for the same language are serialized so only one
+  server process is started.
+- **Worktree-isolated subagents never auto-run post-edit diagnostics**: they
+  get a manager rooted at their worktree (so `rootUri`/`workspaceFolders`
+  match their checkout, not the main one) with edit/write feedback disabled.
+  An explicit `lsp` tool call can still start a server on demand when
+  `features.lsp` is enabled, and it exits when the subagent finishes.
+- **Subagent bash inherits the session OS sandbox** (`sandbox`,
+  `sandboxNetwork`, process/memory limits) with the primary writable root
+  pointed at the subagent's checkout and `additionalDirs` preserved.
 
 ### Plugin inheritance
 

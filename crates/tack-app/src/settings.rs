@@ -7,6 +7,9 @@ use std::path::{Path, PathBuf};
 use tack_session::CompactionSettings;
 
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+/// Default `subagents.maxConcurrent`: 4 parallel child loops bounds the
+/// cargo/rustc/LSP process fan-out on developer machines (`0` = unlimited).
+const DEFAULT_SUBAGENTS_MAX_CONCURRENT: usize = 4;
 
 /// A lazily resolved compaction setting is present but has an invalid shape.
 /// Keeping this as an error type (rather than a String) lets CLI/anyhow and
@@ -270,8 +273,9 @@ pub struct Settings {
     /// task completion (throttled per source).
     pub notifications: bool,
     /// Sub-agent coordination: max concurrently running child loops
-    /// (subagents.maxConcurrent; 0 = unlimited) and the shared token budget
-    /// across all children of a session (subagents.budgetTokens; 0 = none).
+    /// (subagents.maxConcurrent; default 4, 0 = unlimited) and the shared
+    /// token budget across all children of a session
+    /// (subagents.budgetTokens; 0 = none).
     pub subagents_max_concurrent: usize,
     pub subagents_budget_tokens: u64,
     /// Plugin inheritance for sub-agent child loops
@@ -361,7 +365,7 @@ impl Default for Settings {
             background_auto_wake: true,
             update_check: true,
             notifications: true,
-            subagents_max_concurrent: 0,
+            subagents_max_concurrent: DEFAULT_SUBAGENTS_MAX_CONCURRENT,
             subagents_budget_tokens: 0,
             subagents_inherit_plugins: SubagentInheritance::default(),
             extension_lock_required: true,
@@ -1087,7 +1091,7 @@ impl Settings {
                 .and_then(|s| s.get("maxConcurrent"))
                 .and_then(|v| v.as_u64())
                 .map(|v| v as usize)
-                .unwrap_or(0),
+                .unwrap_or(DEFAULT_SUBAGENTS_MAX_CONCURRENT),
             subagents_budget_tokens: raw
                 .get("subagents")
                 .and_then(|s| s.get("budgetTokens"))
@@ -1204,9 +1208,10 @@ impl Settings {
         );
         manager.set_edit_feedback(self.lsp_edit_feedback);
         // Pre-warm the primary server: the session-level manager persists,
-        // so this one spawn covers every lsp call of the session. (Sub-
-        // agents build their own services directly, not via this fn —
-        // they don't pay for servers they may never use.)
+        // so this one spawn covers the session and same-checkout subagents
+        // (they share this manager via SubagentTool::with_lsp). Worktree
+        // subagents get a worktree-scoped manager with post-edit feedback
+        // disabled and never warm from here.
         manager.warmup();
         manager
     }
@@ -1362,6 +1367,29 @@ impl Settings {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn subagents_max_concurrent_defaults_to_four_and_zero_still_means_unlimited() {
+        assert_eq!(Settings::default().subagents_max_concurrent, 4);
+        assert_eq!(
+            Settings::from_raw(serde_json::json!({})).subagents_max_concurrent,
+            4
+        );
+        assert_eq!(
+            Settings::from_raw(serde_json::json!({
+                "subagents": { "maxConcurrent": 0 }
+            }))
+            .subagents_max_concurrent,
+            0
+        );
+        assert_eq!(
+            Settings::from_raw(serde_json::json!({
+                "subagents": { "maxConcurrent": 7 }
+            }))
+            .subagents_max_concurrent,
+            7
+        );
+    }
 
     #[test]
     fn compaction_model_overrides_resolve_per_field() {

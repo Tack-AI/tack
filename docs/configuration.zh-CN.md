@@ -99,7 +99,7 @@ Compaction 与 branch-summary 请求首先采用当前模型的 `maxTokens` 输�
 | `tokenBudget` | number | — | 会话总 token 预算 |
 | `tokenBudgetAction` | string | `"warn"` | 超限动作：`warn`（TUI 警告）\| `pause`（turn 边界停 run）\| `downgrade`（切换便宜模型） |
 | `budgetDowngradeModel` | string | fallbackModels 末位 | downgrade 目标模型（"provider/id"） |
-| `subagents.maxConcurrent` | number | `0`（不限） | 子代理并发上限：同时运行的子代理循环数，超出排队的共享信号量 |
+| `subagents.maxConcurrent` | number | `4` | 子代理并发上限：同时运行的子代理循环数，超出排队的共享信号量（`0` 为不限） |
 | `subagents.budgetTokens` | number | `0`（不限） | 子代理共享 token 预算：本次会话所有子代理（含后台）累计用量上限，超出后拒绝新的子代理调用（子代理不落会话文件，预算钩子看不到它们的用量，故单独管控） |
 | `subagents.inheritPlugins` | string | `"hooks"` | 子代理循环继承哪些插件面：`none`（仅内置工具 + deny 规则）\| `hooks`（插件钩子桥——beforeToolCall 拦截、上下文变换、结果补丁——跟随子代理，堵住护栏绕过缺口）\| `full`（钩子 + 插件工具；agent 定义的 `tools` 白名单仍会收窄合并后的集合）。与普通设置键一样分层，managed 层可钉死 |
 
@@ -124,7 +124,7 @@ Compaction 与 branch-summary 请求首先采用当前模型的 `maxTokens` 输�
 | 键 | 类型 | 默认 | 说明 |
 |---|---|---|---|
 | `lspServers` | object | 内置表 | 扩展名 → server 覆盖：`{"rs": "rust-analyzer", "ts": {"command": "typescript-language-server", "args": ["--stdio"]}}` |
-| `lspEditFeedback` | bool | `true` | edit/write 结果附诊断摘要 |
+| `lspEditFeedback` | bool | `true` | edit/write 结果附诊断摘要。同一 checkout 的子代理共享会话语言服务器并遵循该设置；worktree 子代理不自动跑编辑后诊断（`features.lsp` 开启时仍可显式调用 `lsp` 工具按需启动） |
 
 内置 server 探测：`rs`→rust-analyzer、`ts/tsx/js/jsx/mts/cts/mjs/cjs`→typescript-language-server --stdio、`py/pyi`→pyright-langserver --stdio、`go`→gopls、`c/h/cpp/cc/cxx/hpp/hh`→clangd。二进制不在 PATH 时该扩展名静默禁用（`tack doctor` 可见）。
 
@@ -154,7 +154,7 @@ Compaction 与 branch-summary 请求首先采用当前模型的 `maxTokens` 输�
 
 后端：Linux bubblewrap（只读系统 + 工作区可写）、macOS seatbelt、Windows Job Objects（进程树杀 + 资源限额，非文件系统隔离）。无后端平台降级运行并警告一次。
 
-**可写集合** = 主 cwd + `additionalDirs`/`--add-dir` 的每个目录 + 内置允许（macOS/Linux：`/tmp`、`/private/tmp`、`/private/var/folders`、`/dev`）。集合外的写入在沙箱内报 EPERM，输出会附带当前可写根列表的提示。
+**可写集合** = 主 cwd + `additionalDirs`/`--add-dir` 的每个目录 + 内置允许（macOS/Linux：`/tmp`、`/private/tmp`、`/private/var/folders`、`/dev`）。子代理的 bash 同样继承这套沙箱策略：其主可写根是子代理自己的工作目录（普通子代理为主 checkout；`isolation: "worktree"` 子代理为自己的 worktree——worktree 子代理无法用 bash 写入主 checkout），同时保留 `additionalDirs` 目录。集合外的写入在沙箱内报 EPERM，输出会附带当前可写根列表的提示。
 
 **沙箱内的 CARGO_HOME**：默认 `~/.cargo` 通常不在可写集合里，沙箱内任何要写 registry 的 cargo 命令都会 EPERM。executor 因此自动回退——未显式设置 `CARGO_HOME` 且 `~/.cargo` 不可写时，注入 `CARGO_HOME=$TMPDIR/tack-cargo-home`（各后端都可写，OS 清理后 cargo 自动重新拉取）。要让沙箱内 cargo 使用**真实的** `~/.cargo`（与终端里的 cargo 共享缓存），把它的**绝对路径**加进 `additionalDirs`（设置解析不做 `~` 展开）：
 
