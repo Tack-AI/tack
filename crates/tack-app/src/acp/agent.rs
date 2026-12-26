@@ -46,6 +46,9 @@ pub struct TackAcpAgent {
     thinking: Option<tack_ai::ThinkingLevel>,
     settings: Settings,
     no_mcp: bool,
+    /// Raw client-RPC bridge installed by `acp::connect_with_bridge`. Used to
+    /// back `ask_user` with `elicitation/create` on form-capable clients.
+    client_rpc_bridge: Option<super::client_rpc::ClientRpcBridge>,
 }
 
 impl std::fmt::Debug for TackAcpAgent {
@@ -191,6 +194,7 @@ impl TackAcpAgent {
             thinking,
             settings,
             no_mcp: false,
+            client_rpc_bridge: None,
         }
     }
 
@@ -232,6 +236,12 @@ impl TackAcpAgent {
                 tracing::debug!("_auth/status_update failed: {e}");
             }
         });
+    }
+
+    /// Attach the transport's out-of-band client-RPC bridge (set once when
+    /// the connection is built, before any prompt runs).
+    pub(crate) fn set_client_rpc_bridge(&mut self, bridge: super::client_rpc::ClientRpcBridge) {
+        self.client_rpc_bridge = Some(bridge);
     }
 
     fn notify(&self, session_id: &SessionId, update: SessionUpdate) {
@@ -1083,6 +1093,22 @@ impl Agent for TackAcpAgent {
                     super::terminal::AcpTerminalExecutor {
                         bridge: state.bridge.clone(),
                     },
+                ));
+            }
+            // ask_user: bridge to the editor's native form dialog when the
+            // client advertised `elicitation.form`. Clients without form
+            // elicitation keep `None` and degrade in-band like other headless
+            // modes, so we never park on a dialog the client cannot render.
+            if let Some(rpc_bridge) = self
+                .client_rpc_bridge
+                .as_ref()
+                .filter(|b| b.supports_form_elicitation())
+            {
+                services = services.with_ask_user(std::sync::Arc::new(
+                    super::ask_user::AcpAskUserHandler::new(
+                        rpc_bridge.clone(),
+                        session_key.clone(),
+                    ),
                 ));
             }
             let mut tools = tack_tools::create_coding_tools(&services);

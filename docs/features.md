@@ -926,7 +926,11 @@ definition edits needed.
   it a pick-several checkbox dialog whose answer is all selected labels) or
   plain free-text when options are omitted. The TUI walks the questions one
   dialog at a time (Esc dismisses the batch and the tool result tells the
-  model to decide on its own). Headless modes (print/rpc/acp/serve) and
+  model to decide on its own). In ACP, clients that advertise
+  `clientCapabilities.elicitation.form` (such as Zed and current JetBrains AI
+  Chat) receive the batch as one native `elicitation/create` form; declining
+  or cancelling it produces the same in-band "decide on your own" result.
+  Other headless modes (print/rpc/acp without form elicitation/serve) and
   subagents register the tool without an interactive handler: calling it
   returns an in-band "no interactive user" message so the model proceeds
   with its best judgment instead of blocking (same policy as MCP elicitation

@@ -225,6 +225,16 @@ sign-in gate (JetBrains Air) do not wait for a login tack never performs;
 clients that do not know the extension ignore both, and the auth method is a
 standard ACP `agent` method.
 
+ACP v1 `elicitation/create` (form mode, session-scoped) is sent from an
+out-of-band JSON-RPC framing bridge (`crates/tack-app/src/acp/client_rpc.rs`)
+because crate 0.10 predates elicitation and its extension transport prepends
+`_` to method names. It is strictly capability-gated on the client's raw
+`initialize` params (`clientCapabilities.elicitation.form`): clients that do
+not advertise it never receive `elicitation/create` (`ask_user` keeps the
+in-band headless fallback). This is an additive use of an upstream ACP
+method under protocol version negotiation — no version bump or client
+migration is required.
+
 **Commitment.** Tack tracks stable upstream ACP releases and negotiates
 the version per the ACP spec. ACP-side breaking changes arrive only via
 upstream crate upgrades, are called out in the CHANGELOG, and are tracked

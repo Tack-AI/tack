@@ -73,6 +73,15 @@ notice can parse entries (same convention as TS pi).
 
 ### Fixed
 
+- **ACP `ask_user` asks form-capable editors instead of failing as headless**:
+  `tack acp` advertised `ask_user` but never installed an `AskUserHandler`, so
+  every call returned "ask_user is unavailable in this mode" (most visible
+  with `codebuddy` models, which frequently ask structured questions).
+  Clients advertising `clientCapabilities.elicitation.form` (Zed, current
+  JetBrains AI Chat) now receive the questions as one native ACP
+  `elicitation/create` form and their answers return to the agent; declining
+  or cancelling behaves like TUI Esc. Clients without form elicitation keep
+  the in-band fallback.
 - **ACP session replay carries tool output**: `session/load` re-sent tool
   calls as completed-but-empty cards, so clients that resume a session from
   the agent (Zed, JetBrains AI Chat) showed every bash/read/write result as a

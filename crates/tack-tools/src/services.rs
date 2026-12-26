@@ -47,8 +47,9 @@ pub struct ToolServices {
     /// `TACK_MEMORY_DIR` env wins over this; see `memory::user_memory_dir`.
     pub memory_dir_override: Option<PathBuf>,
     /// Interactive "ask the user" channel for the ask_user tool. The TUI
-    /// installs a dialog-backed handler; headless modes leave it None and
-    /// the tool returns an in-band "no interactive user" message.
+    /// (dialog) and form-capable ACP clients (elicitation) install a handler;
+    /// headless modes leave it None and the tool returns an in-band "no
+    /// interactive user" message.
     pub ask_user: Option<Arc<dyn crate::ask_user::AskUserHandler>>,
 }
 

@@ -200,6 +200,14 @@ Tack 会声明一个由 agent 自行管理的认证方法，并发送 JetBrains 
 （JetBrains Air）不会一直等待 Tack 永远不会发起的登录；不认识该扩展的客户端
 会忽略它和这个认证方法，而该方法本身是标准的 ACP `agent` 方法。
 
+ACP v1 `elicitation/create`（表单模式，会话级 scope）由一条独立的 JSON-RPC
+帧桥发送（`crates/tack-app/src/acp/client_rpc.rs`），因为 crate 0.10 尚未建模
+elicitation，且其扩展方法传输会给方法名加 `_` 前缀。它严格按客户端原始
+`initialize` 参数中的 `clientCapabilities.elicitation.form` 能力开关：未声明
+该能力的客户端绝不会收到 `elicitation/create`（`ask_user` 保持原有的带内
+headless 降级）。这只是在上游 ACP 版本协商下对上游既有方法的增量调用，
+不需要提升协议版本，也不需要客户端迁移。
+
 **承诺。** Tack 跟踪上游 ACP 的稳定版本，并按 ACP 规范协商版本。
 ACP 侧的破坏性变更只通过上游 crate 升级进入，会在 CHANGELOG 中
 明确指出，并在 `docs/upstream-alignment.md`（§5）中跟踪。

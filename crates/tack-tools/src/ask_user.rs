@@ -5,11 +5,12 @@
 //!
 //! The tool itself is UI-agnostic: the host injects an [`AskUserHandler`]
 //! via `ToolServices::with_ask_user`. The interactive TUI installs a
-//! dialog-backed handler (tack-app `ask_user` module); headless modes
-//! (print/rpc/acp/serve) and subagents install none, and the tool then
-//! returns an in-band "no interactive user" message so the model proceeds
-//! with its best judgment instead of blocking forever (same policy as MCP
-//! elicitation, which headless modes decline).
+//! dialog-backed handler, and ACP installs an `elicitation/create`-backed
+//! handler when the client advertises form elicitation; other headless modes
+//! (print/rpc/acp without form elicitation/serve) and subagents install none,
+//! and the tool then returns an in-band "no interactive user" message so the
+//! model proceeds with its best judgment instead of blocking forever (same
+//! policy as MCP elicitation, which headless modes decline).
 
 use std::sync::Arc;
 
