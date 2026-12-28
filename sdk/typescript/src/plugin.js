@@ -3,7 +3,7 @@
 
 import { createPeer, PeerError, ERR_METHOD_NOT_FOUND } from "./peer.js";
 
-export const PROTOCOL_VERSION = "3.2.0";
+export const PROTOCOL_VERSION = "3.3.0";
 const ERR_INVALID_PARAMS = -32602;
 const ERR_CAPABILITY_NOT_GRANTED = -32002;
 
@@ -386,6 +386,7 @@ function makeHostClient(peer) {
     session: () => call("session/get"),
     sendUserMessage: (text) => call("session/sendUserMessage", { text }),
     appendEntry: (customType, data) => call("session/appendEntry", { customType, data }),
+    appendUsage: (record) => call("session/appendUsage", record),
     snapshot: () => call("snapshot/get"),
     config: () => call("config/get").then((r) => r.config),
     registerProvider: (provider) => call("host/registerProvider", { provider }),

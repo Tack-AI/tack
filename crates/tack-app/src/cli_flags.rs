@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
-use tack_agent_core::AgentTool;
+use tack_agent_core::{AgentTool, MissingToolError};
 use tack_session::SessionManager;
 
 /// The built-in coding tools (for --no-builtin-tools / --tools filtering).
@@ -241,6 +241,41 @@ pub fn split_for_tool_search_dynamic(
         ),
     ));
     ((active, pool), Some(shared))
+}
+
+/// Explain how to reach a tool the model called before declaring it. The
+/// static names are snapshotted for the run; the dynamic pool is read at the
+/// call so asynchronously connected MCP tools get the same guidance. This
+/// hook only changes the diagnostic: activation remains exclusively the
+/// result of an explicit `tool_search` execution.
+pub fn deferred_tool_missing_error(
+    tool_pool: &[Arc<dyn AgentTool>],
+    dynamic_tool_pool: &Option<SharedToolPool>,
+) -> Option<MissingToolError> {
+    if tool_pool.is_empty() && dynamic_tool_pool.is_none() {
+        return None;
+    }
+    let static_names: std::collections::HashSet<String> = tool_pool
+        .iter()
+        .map(|tool| tool.name().to_string())
+        .collect();
+    let dynamic_tool_pool = dynamic_tool_pool.clone();
+    Some(Arc::new(move |call| {
+        let name = call.tool_name;
+        let statically_known = static_names.contains(name);
+        let dynamically_known = dynamic_tool_pool.as_ref().is_some_and(|pool| {
+            pool.lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .iter()
+                .any(|tool| tool.name() == name)
+        });
+        (statically_known || dynamically_known).then(|| {
+            format!(
+                "Tool {name} is not available as a direct tool call: \
+                 call tool_search first to activate it"
+            )
+        })
+    }))
 }
 
 /// System-prompt section listing deferred MCP servers (pi's `mcp_servers`
@@ -743,6 +778,38 @@ mod tests {
 
     fn stub(name: &'static str, deferred: bool) -> Arc<dyn AgentTool> {
         Arc::new(StubTool { name, deferred })
+    }
+
+    #[test]
+    fn deferred_missing_tool_error_covers_static_and_live_dynamic_pools_only() {
+        let static_pool = vec![stub("mcp__docs__search", true)];
+        let dynamic_pool = Some(Arc::new(std::sync::Mutex::new(Vec::new())));
+        let hook = deferred_tool_missing_error(&static_pool, &dynamic_pool)
+            .expect("a pool installs the missing-tool hook");
+        let args = serde_json::json!({"query": "guide"});
+        let call = |name| tack_agent_core::MissingToolCallContext {
+            tool_call_id: "call-1",
+            tool_name: name,
+            args: &args,
+        };
+
+        assert_eq!(
+            hook(&call("mcp__docs__search")).as_deref(),
+            Some(
+                "Tool mcp__docs__search is not available as a direct tool call: \
+                 call tool_search first to activate it"
+            )
+        );
+        assert_eq!(hook(&call("unknown")), None);
+
+        dynamic_pool
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .push(stub("mcp__late__tool", true));
+        assert!(hook(&call("mcp__late__tool")).is_some_and(|error| error.contains("tool_search")));
+        assert!(deferred_tool_missing_error(&[], &None).is_none());
     }
 
     #[test]

@@ -67,6 +67,8 @@ impl Provider for ScriptedProvider {
 
 fn test_model() -> Model {
     Model {
+        rank: None,
+        label: None,
         id: "mock".into(),
         name: "Mock".into(),
         api: "anthropic-messages".into(),

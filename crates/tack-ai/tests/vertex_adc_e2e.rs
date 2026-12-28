@@ -67,6 +67,8 @@ async fn vertex_adc_bearer_flow() {
     }
 
     let mut model = Model {
+        rank: None,
+        label: None,
         id: "gemini-test".to_string(),
         name: "Gemini".to_string(),
         api: "google-vertex".to_string(),

@@ -3,7 +3,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::compat::{
     REASONING_FIELDS, append_openai_reasoning_detail, encode_opaque_signature, get_compat,
-    is_openai_reasoning_detail,
+    parse_openai_reasoning_detail,
 };
 use super::params::{
     build_params, grammar_constraint_map, has_auth_header, resolve_cache_retention,
@@ -97,6 +97,48 @@ fn map_stop_reason(reason: &str) -> (StopReason, Option<String>) {
             Some(format!("Provider finish_reason: {other}")),
         ),
     }
+}
+
+/// Record OpenRouter's upstream finish reason without changing the mapped
+/// OpenAI stop reason. Kept separate from the raw wire reason for diagnostics.
+fn apply_openrouter_native_finish_reason(
+    output: &mut AssistantMessage,
+    finish_reason: &str,
+    native_reason: &str,
+) {
+    if native_reason == finish_reason {
+        return;
+    }
+    output.raw_stop_reason = Some(format!("{finish_reason}.{native_reason}"));
+    if output.stop_reason == StopReason::Error
+        && let Some(error) = &mut output.error_message
+    {
+        error.push_str(&format!(" (native_finish_reason: {native_reason})"));
+    }
+}
+
+/// OpenRouter maps Gemini's transient MALFORMED_RESPONSE to `stop` after
+/// reasoning has streamed. Only that exact native reason turns a turn with no
+/// visible text or tool call into the retryable empty-response error; all
+/// other clean or unknown native stops remain untouched.
+fn flag_openrouter_empty_stop(output: &mut AssistantMessage, native_reason: &str) {
+    if output.stop_reason != StopReason::Stop
+        || !native_reason.eq_ignore_ascii_case("malformed_response")
+    {
+        return;
+    }
+    let has_visible_output = output.content.iter().any(|block| match block {
+        ContentBlock::ToolCall { .. } => true,
+        ContentBlock::Text { text, .. } => !text.trim().is_empty(),
+        _ => false,
+    });
+    if has_visible_output {
+        return;
+    }
+    output.stop_reason = StopReason::Error;
+    output.error_message = Some(format!(
+        "OpenRouter returned an empty response (native_finish_reason: {native_reason})"
+    ));
 }
 
 /// Streaming tool-call bookkeeping (by stream index and by id).
@@ -256,6 +298,10 @@ pub(crate) async fn run(
     let mut unindexed_tool_args: std::collections::HashMap<usize, ToolCallArgumentsStream> =
         std::collections::HashMap::new();
     let mut has_finish_reason = false;
+    let is_openrouter = model.provider == "openrouter" || model.base_url.contains("openrouter.ai");
+    // Kept across chunks so a trailing finish chunk without the extension
+    // cannot erase the native reason recorded by an earlier chunk.
+    let mut native_finish_reason: Option<String> = None;
     let mut stream_error: Option<crate::api::ApiError> = None;
     // `reasoning_details` are replay metadata, not user-visible deltas. Keep
     // them in memory during streaming and serialize once when the stream
@@ -311,11 +357,23 @@ pub(crate) async fn run(
             output.usage = parse_chunk_usage(usage, &model);
         }
 
+        if is_openrouter
+            && let Some(native) = choice
+                .get("native_finish_reason")
+                .and_then(Value::as_str)
+                .filter(|reason| !reason.is_empty())
+        {
+            native_finish_reason = Some(native.to_string());
+        }
+
         if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
             output.raw_stop_reason = Some(reason.to_string());
             let (stop_reason, error_message) = map_stop_reason(reason);
             output.stop_reason = stop_reason;
             output.error_message = error_message;
+            if let Some(native) = native_finish_reason.as_deref() {
+                apply_openrouter_native_finish_reason(&mut output, reason, native);
+            }
             has_finish_reason = true;
         }
 
@@ -414,10 +472,10 @@ pub(crate) async fn run(
         // only; merge consecutive text/summary deltas, keep encrypted
         // entries discrete.
         if let Some(details) = delta.get("reasoning_details").and_then(Value::as_array) {
-            for detail in details {
-                if !is_openai_reasoning_detail(detail) {
+            for raw_detail in details {
+                let Some(detail) = parse_openai_reasoning_detail(raw_detail) else {
                     continue;
-                }
+                };
                 // ensureThinkingBlock("")
                 if !matches!(output.content.last(), Some(ContentBlock::Thinking { .. })) {
                     output.content.push(ContentBlock::Thinking {
@@ -741,6 +799,9 @@ pub(crate) async fn run(
         } else {
             StopReason::Stop
         };
+    }
+    if let Some(native) = native_finish_reason.as_deref() {
+        flag_openrouter_empty_stop(&mut output, native);
     }
     if output.stop_reason == StopReason::Error {
         let message = output

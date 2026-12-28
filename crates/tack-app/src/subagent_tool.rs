@@ -63,6 +63,40 @@ impl AgentHooks for SteeringHook {
     }
 }
 
+/// Parent-session accounting endpoint for a child's real assistant usage.
+/// Implemented by each host mode so foreground and detached/background runs
+/// share exactly the same persistence path. Recording is per assistant
+/// message; the child transcript remains in its own independent session.
+#[async_trait::async_trait]
+pub(crate) trait SubagentUsageRecorder: Send + Sync {
+    async fn record_subagent_usage(
+        &self,
+        provider: &str,
+        model: &str,
+        usage: tack_ai::Usage,
+        note: Option<String>,
+        attribution: Option<tack_session::UsageAttribution>,
+    ) -> Result<(), String>;
+}
+
+#[async_trait::async_trait]
+impl SubagentUsageRecorder for tokio::sync::Mutex<tack_session::SessionManager> {
+    async fn record_subagent_usage(
+        &self,
+        provider: &str,
+        model: &str,
+        usage: tack_ai::Usage,
+        note: Option<String>,
+        attribution: Option<tack_session::UsageAttribution>,
+    ) -> Result<(), String> {
+        self.lock()
+            .await
+            .append_usage_attributed("subagent", provider, model, usage, note, attribution)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+}
+
 /// Cross-run coordination for sub-agents, shared by every SubagentTool clone
 /// in a session (foreground, parallel batches, and fire-and-forget children):
 /// a concurrency cap (semaphore) so N parallel calls don't stampede the
@@ -151,6 +185,9 @@ pub struct SubagentTool {
     background: Option<tack_tools::background::BackgroundTaskManager>,
     /// Shared concurrency/budget coordination (clones share the same state).
     limits: Arc<SubagentLimits>,
+    /// Parent session's usage ledger. `None` preserves standalone tool tests
+    /// and embedders that do not own a parent session.
+    usage_recorder: Option<Arc<dyn SubagentUsageRecorder>>,
     /// User-scope memory root override propagated to the child tool set
     /// (settings `memoryDirectory`; TACK_MEMORY_DIR env wins regardless).
     memory_dir_override: Option<std::path::PathBuf>,
@@ -211,6 +248,7 @@ impl Clone for SubagentTool {
             hook_engine: self.hook_engine.clone(),
             background: self.background.clone(),
             limits: self.limits.clone(),
+            usage_recorder: self.usage_recorder.clone(),
             memory_dir_override: self.memory_dir_override.clone(),
             cwd: self.cwd.clone(),
             cache_retention: self.cache_retention,
@@ -245,6 +283,7 @@ impl SubagentTool {
             hook_engine: None,
             background: None,
             limits: Arc::new(SubagentLimits::new(None, None)),
+            usage_recorder: None,
             memory_dir_override: None,
             cwd: None,
             cache_retention: None,
@@ -424,6 +463,13 @@ impl SubagentTool {
     /// shared across every prompt's tool set and every background child.
     pub(crate) fn with_shared_limits(mut self, limits: Arc<SubagentLimits>) -> Self {
         self.limits = limits;
+        self
+    }
+
+    /// Attach the parent session's usage ledger. The recorder is cloned into
+    /// background children, so its ownership must not end with the prompt.
+    pub(crate) fn with_usage_recorder(mut self, recorder: Arc<dyn SubagentUsageRecorder>) -> Self {
+        self.usage_recorder = Some(recorder);
         self
     }
 
@@ -1131,6 +1177,7 @@ impl SubagentTool {
             fallback_models: Vec::new(),
             tool_pool: Vec::new(),
             dynamic_tool_pool: None,
+            missing_tool_error: None,
             retry_cancel: None,
         };
         let context = AgentContext {
@@ -1142,13 +1189,18 @@ impl SubagentTool {
         // Persist the child transcript to its own session file (grouped with
         // the parent's sessions dir) so hosts can offer transcript drill-down.
         let session_cwd = self.cwd()?;
-        let mut child_session = match tack_session::SessionManager::create(&session_cwd, None) {
-            Ok(session) => Some(session),
-            Err(e) => {
-                tracing::warn!("subagent child session create failed: {e}");
-                None
-            }
-        };
+        let session_dir = self
+            .agent_dir
+            .as_ref()
+            .map(|agent_dir| tack_session::default_session_dir(&session_cwd, agent_dir));
+        let mut child_session =
+            match tack_session::SessionManager::create(&session_cwd, session_dir) {
+                Ok(session) => Some(session),
+                Err(e) => {
+                    tracing::warn!("subagent child session create failed: {e}");
+                    None
+                }
+            };
         if let Some(session) = child_session.as_mut() {
             let _ = session.append_message(tack_agent_core::AgentMessage::user(task.clone()));
             let title: String = task.chars().take(60).collect();
@@ -1167,6 +1219,7 @@ impl SubagentTool {
         let mut stop_reason = String::from("stop");
         let mut error: Option<String> = None;
         let mut usage_tokens = 0u64;
+        let usage_note = agent_type(agent_def.as_ref());
         while let Some(event) = stream.next().await {
             match event {
                 AgentEvent::ToolExecutionStart { tool_name, .. } => {
@@ -1176,11 +1229,18 @@ impl SubagentTool {
                     }
                 }
                 AgentEvent::MessageEnd { message, .. } => {
-                    if let Some(session) = child_session.as_mut()
-                        && let Err(e) = session.append_message(message.clone())
-                    {
-                        tracing::warn!("subagent session persist failed: {e}");
-                    }
+                    let attribution = child_session.as_mut().and_then(|session| {
+                        match session.append_message(message.clone()) {
+                            Ok(entry_id) => Some(tack_session::UsageAttribution {
+                                session_id: session.session_id().to_string(),
+                                entry_id,
+                            }),
+                            Err(e) => {
+                                tracing::warn!("subagent session persist failed: {e}");
+                                None
+                            }
+                        }
+                    });
                     if let tack_agent_core::AgentMessage::Assistant(a) = message {
                         if a.stop_reason == tack_ai::StopReason::Error {
                             stop_reason = "error".to_string();
@@ -1191,6 +1251,23 @@ impl SubagentTool {
                             final_text = text;
                         }
                         usage_tokens += a.usage.total_tokens;
+                        if let Some(recorder) = &self.usage_recorder {
+                            let actual_model = a.response_model.as_deref().unwrap_or(&a.model);
+                            if let Err(e) = recorder
+                                .record_subagent_usage(
+                                    &a.provider,
+                                    actual_model,
+                                    a.usage.clone(),
+                                    Some(usage_note.clone()),
+                                    attribution,
+                                )
+                                .await
+                            {
+                                tracing::warn!(
+                                    "failed to record subagent usage in parent session: {e}"
+                                );
+                            }
+                        }
                     }
                 }
                 _ => {}
@@ -1341,6 +1418,79 @@ mod tests {
             super::subagent_tool_test_support::test_model(),
             Arc::new(tack_ai::oauth::StaticAuth::from(None)),
         )
+    }
+
+    /// Foreground children persist their real response identity and complete
+    /// Usage once in the parent ledger, without joining the parent context.
+    #[tokio::test]
+    async fn foreground_run_records_real_usage_in_parent_session() {
+        let mut event = super::subagent_tool_test_support::done_event("child done", 700);
+        let tack_ai::AssistantMessageEvent::Done { message, .. } = &mut event else {
+            unreachable!()
+        };
+        message.provider = "child-provider".into();
+        message.model = "requested-child".into();
+        message.response_model = Some("actual-child".into());
+        message.usage.input = 400;
+        message.usage.output = 200;
+        message.usage.cache_read = 75;
+        message.usage.cache_write = 25;
+        message.usage.reasoning = Some(50);
+        message.usage.cost.input = 0.1;
+        message.usage.cost.output = 0.2;
+        message.usage.cost.cache_read = 0.03;
+        message.usage.cost.cache_write = 0.04;
+        message.usage.cost.total = 0.37;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = Arc::new(tokio::sync::Mutex::new(
+            tack_session::SessionManager::in_memory(tmp.path()),
+        ));
+        parent
+            .lock()
+            .await
+            .append_message(tack_agent_core::AgentMessage::user("parent"))
+            .unwrap();
+        let context_len = parent.lock().await.build_session_context().messages.len();
+        let tool = make_tool(event)
+            .with_usage_recorder(parent.clone())
+            .with_agent_dir(tmp.path().join("agent"));
+        let (_, details) = tool
+            .run(json!({"task": "delegate"}), CancellationToken::new(), None)
+            .await
+            .unwrap();
+        assert_eq!(details["usageTokens"], 700);
+
+        let parent = parent.lock().await;
+        let usage_entries: Vec<_> = parent
+            .entries()
+            .into_iter()
+            .filter(|entry| matches!(entry, tack_session::SessionEntry::Usage { .. }))
+            .collect();
+        assert_eq!(
+            usage_entries.len(),
+            1,
+            "no aggregate duplicate: {usage_entries:?}"
+        );
+        assert!(matches!(
+            &usage_entries[0],
+            tack_session::SessionEntry::Usage { kind, provider, model, usage, note, .. }
+                if kind == "subagent" && provider == "child-provider" && model == "actual-child"
+                    && note.as_deref() == Some("subagent") && usage.input == 400
+                    && usage.output == 200 && usage.cache_read == 75 && usage.cache_write == 25
+                    && usage.reasoning == Some(50) && usage.total_tokens == 700
+                    && usage.cost.total == 0.37
+        ));
+        let totals = parent.session_totals();
+        assert_eq!(totals.total_tokens, 700);
+        assert_eq!(totals.cost.total, 0.37);
+        let tack_session::SessionEntry::Usage { child_session, .. } = &usage_entries[0] else {
+            unreachable!()
+        };
+        let attribution = child_session.as_ref().expect("child attribution");
+        assert!(!attribution.session_id.is_empty());
+        assert!(!attribution.entry_id.is_empty());
+        assert_eq!(parent.build_session_context().messages.len(), context_len);
     }
 
     /// A successful run reports usageTokens and charges the shared budget.
@@ -1509,6 +1659,57 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         panic!("background child's usage never reached the shared budget");
+    }
+
+    #[tokio::test]
+    async fn background_run_records_parent_usage_exactly_once() {
+        use tack_agent_core::AgentTool as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = Arc::new(tokio::sync::Mutex::new(
+            tack_session::SessionManager::in_memory(tmp.path()),
+        ));
+        parent
+            .lock()
+            .await
+            .append_message(tack_agent_core::AgentMessage::user("parent"))
+            .unwrap();
+        let context_len = parent.lock().await.build_session_context().messages.len();
+        let tool = make_tool(super::subagent_tool_test_support::done_event(
+            "bg done", 250,
+        ))
+        .with_limits(None, Some(1000))
+        .with_background(tack_tools::background::BackgroundTaskManager::new())
+        .with_usage_recorder(parent.clone());
+        tool.execute(
+            "call-1",
+            json!({"task": "x", "run_in_background": true}),
+            CancellationToken::new(),
+            &|_| {},
+        )
+        .await
+        .unwrap();
+
+        for _ in 0..100 {
+            if parent.lock().await.session_totals().total_tokens == 250 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        // Let any erroneous second/aggregate accounting path run too.
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        let parent = parent.lock().await;
+        assert_eq!(parent.session_totals().total_tokens, 250);
+        assert_eq!(
+            parent
+                .entries()
+                .into_iter()
+                .filter(|entry| matches!(entry, tack_session::SessionEntry::Usage { .. }))
+                .count(),
+            1
+        );
+        assert_eq!(parent.build_session_context().messages.len(), context_len);
     }
 
     /// Regression (HIGH): the child loop used to run with bare NoopHooks,
@@ -1737,7 +1938,7 @@ mod tests {
         assert!(err.contains("locked to anthropic"), "{err}");
         // Same-provider but non-locked model is rejected too.
         let err = tool
-            .resolve_child_model(Some("anthropic/claude-sonnet-4-5"), agent_dir.path())
+            .resolve_child_model(Some("anthropic/claude-sonnet-5-6"), agent_dir.path())
             .unwrap_err();
         assert!(err.contains("locked to claude-haiku-4-5"), "{err}");
         // The exact locked model and the inherited parent model both pass.
@@ -2770,6 +2971,8 @@ pub(crate) mod subagent_tool_test_support {
     /// the tool's own (scripted) provider instead of a real API client.
     pub fn test_model() -> Model {
         Model {
+            rank: None,
+            label: None,
             id: "test-model".into(),
             name: "test".into(),
             api: "test-unknown-api".into(),

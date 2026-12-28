@@ -162,6 +162,7 @@ impl LlmEvaluator {
             fallback_models: Vec::new(),
             tool_pool: Vec::new(),
             dynamic_tool_pool: None,
+            missing_tool_error: None,
             retry_cancel: None,
         };
         let context = tack_agent_core::AgentContext {

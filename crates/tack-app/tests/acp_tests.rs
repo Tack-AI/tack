@@ -34,15 +34,17 @@ use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 #[derive(Debug, Default)]
 struct ScriptedProvider {
     scripts: Mutex<Vec<AssistantMessage>>,
+    contexts: Arc<Mutex<Vec<Context>>>,
 }
 
 impl Provider for ScriptedProvider {
     fn stream(
         &self,
         model: &Model,
-        _context: &Context,
+        context: &Context,
         _options: StreamOptions,
     ) -> tack_ai::AssistantMessageEventStream {
+        self.contexts.lock().unwrap().push(context.clone());
         let (sender, stream) = event_stream();
         let message = {
             let mut scripts = self.scripts.lock().unwrap();
@@ -88,6 +90,8 @@ impl Provider for ScriptedProvider {
 
 fn test_model() -> Model {
     Model {
+        rank: None,
+        label: None,
         id: "mock".into(),
         name: "Mock".into(),
         api: "anthropic-messages".into(),
@@ -216,6 +220,7 @@ struct Harness {
     client_conn: Rc<ClientSideConnection>,
     client: TestClient,
     session_dir: tempfile::TempDir,
+    provider: Arc<ScriptedProvider>,
 }
 
 /// Shared agent dir for all tests in this binary (sessions land under
@@ -235,6 +240,7 @@ async fn harness(scripts: Vec<AssistantMessage>) -> Harness {
     test_agent_dir();
     let provider = Arc::new(ScriptedProvider {
         scripts: Mutex::new(scripts),
+        contexts: Default::default(),
     });
     test_agent_dir();
     let session_dir = tempfile::tempdir().unwrap();
@@ -247,7 +253,7 @@ async fn harness(scripts: Vec<AssistantMessage>) -> Harness {
     let agent = TackAcpAgent::with_dependencies(
         shared.clone(),
         test_model(),
-        provider,
+        provider.clone(),
         std::sync::Arc::new(tack_ai::oauth::StaticAuth::from(Some(
             "test-key".to_string(),
         ))),
@@ -280,6 +286,7 @@ async fn harness(scripts: Vec<AssistantMessage>) -> Harness {
         client_conn: Rc::new(client_conn),
         client,
         session_dir,
+        provider,
     }
 }
 
@@ -366,6 +373,55 @@ acp_test!(initialize_and_prompt_text, async {
         .collect();
     assert!(text.contains("hello from tack"), "updates: {text:?}");
 });
+
+acp_test!(
+    prompt_uses_the_model_selected_after_the_previous_turn,
+    async {
+        let h = harness(vec![assistant_text("first"), assistant_text("second")]).await;
+        h.client_conn
+            .initialize(InitializeRequest::new(ProtocolVersion::V1))
+            .await
+            .unwrap();
+        let session = h
+            .client_conn
+            .new_session(NewSessionRequest::new(h.session_dir.path().to_path_buf()))
+            .await
+            .unwrap();
+        h.client_conn
+            .prompt(PromptRequest::new(
+                session.session_id.clone(),
+                vec![text_block("one")],
+            ))
+            .await
+            .unwrap();
+        h.client_conn
+            .set_session_model(agent_client_protocol::SetSessionModelRequest::new(
+                session.session_id.clone(),
+                "claude-sonnet-5-6",
+            ))
+            .await
+            .unwrap();
+        h.client_conn
+            .prompt(PromptRequest::new(
+                session.session_id,
+                vec![text_block("two")],
+            ))
+            .await
+            .unwrap();
+
+        let contexts = h.provider.contexts.lock().unwrap();
+        assert_eq!(contexts.len(), 2);
+        let first = contexts[0].system_prompt.as_deref().unwrap();
+        let second = contexts[1].system_prompt.as_deref().unwrap();
+        assert!(first.contains(&tack_agent_core::render_model_section(&test_model())));
+        let selected = tack_ai::providers::builtin_model("anthropic", "claude-sonnet-5-6").unwrap();
+        assert!(
+            second.contains(&tack_agent_core::render_model_section(&selected)),
+            "second request prompt: {second}"
+        );
+        assert!(!second.contains("You are powered by the model Mock "));
+    }
+);
 
 acp_test!(tool_call_with_permission_flow, async {
     // write is a mutating tool → triggers the permission flow in ask mode.
@@ -741,6 +797,7 @@ acp_test!(bash_uses_client_terminal_when_offered, async {
             assistant_tool_call("t1", "bash", json!({"command": "echo hi"})),
             assistant_text("done"),
         ]),
+        contexts: Default::default(),
     });
     let session_dir = tempfile::tempdir().unwrap();
     test_agent_dir();

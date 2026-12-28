@@ -9,6 +9,7 @@ pub mod export;
 #[cfg(feature = "ext")]
 pub mod ext;
 pub mod footer;
+pub mod frame_pacer;
 pub mod fullscreen;
 pub mod history_search;
 pub mod images;
@@ -216,6 +217,18 @@ pub enum AppEvent {
     McpSamplingDone {
         usage: tack_ai::Usage,
         model: String,
+    },
+    /// A built-in child asks the UI loop to persist real assistant usage in
+    /// its parent session. Routing by id keeps detached children working
+    /// after SessionBack and prevents writes into a replacement session.
+    RecordSubagentUsage {
+        session_id: String,
+        provider: String,
+        model: String,
+        usage: tack_ai::Usage,
+        note: Option<String>,
+        attribution: Option<tack_session::UsageAttribution>,
+        respond: tokio::sync::oneshot::Sender<Result<(), String>>,
     },
     /// The background startup update check found a newer tack release.
     UpdateAvailable(String),
@@ -446,6 +459,7 @@ pub struct TuiApp {
     /// Incremental markdown cache for the streaming partial (see
     /// stream_md.rs): closed-prefix renders reused across re-parse passes.
     stream_md_cache: stream_md::StreamMarkdownCache,
+    frame_pacer: frame_pacer::FramePacer,
     // Run control
     running: bool,
     /// Manual /compact in flight (spawned; the result lands as
@@ -807,6 +821,7 @@ impl TuiApp {
             tool_render_cache: HashMap::new(),
             tool_heights: HashMap::new(),
             stream_md_cache: stream_md::StreamMarkdownCache::new(),
+            frame_pacer: frame_pacer::FramePacer::default(),
             running: false,
             compacting: false,
             bang_cancel: HashMap::new(),
@@ -1802,6 +1817,53 @@ impl TuiApp {
             AppEvent::McpSamplingDone { usage, model } => {
                 self.handle_mcp_sampling_done(&usage, &model);
             }
+            AppEvent::RecordSubagentUsage {
+                session_id,
+                provider,
+                model,
+                usage,
+                note,
+                attribution,
+                respond,
+            } => {
+                let result = if let Some(session) = self.run_session.clone() {
+                    let mut session = session.lock().await;
+                    if session.session_id() != session_id {
+                        Err("subagent parent session is no longer active".to_string())
+                    } else {
+                        session
+                            .append_usage_attributed(
+                                "subagent",
+                                &provider,
+                                &model,
+                                usage.clone(),
+                                note,
+                                attribution.clone(),
+                            )
+                            .map(|_| ())
+                            .map_err(|e| e.to_string())
+                    }
+                } else if self.state.session.session_id() == session_id {
+                    self.state
+                        .session
+                        .append_usage_attributed(
+                            "subagent",
+                            &provider,
+                            &model,
+                            usage.clone(),
+                            note,
+                            attribution,
+                        )
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                } else {
+                    Err("subagent parent session is no longer active".to_string())
+                };
+                if result.is_ok() {
+                    self.handle_external_usage_recorded(&usage);
+                }
+                let _ = respond.send(result);
+            }
             AppEvent::ExtUiRequest(request) => {
                 // Without extensions no plugin exists to send this; drop.
                 #[cfg(feature = "ext")]
@@ -2071,6 +2133,8 @@ mod tests {
 
     fn message_update() -> AgentEvent {
         let model = Model {
+            rank: None,
+            label: None,
             id: "mock".to_string(),
             name: "Mock".to_string(),
             api: "mock".to_string(),
@@ -2109,6 +2173,8 @@ mod tests {
         };
         // Usage reported: straight accumulation.
         let model = Model {
+            rank: None,
+            label: None,
             id: "m".into(),
             name: "m".into(),
             api: "x".into(),

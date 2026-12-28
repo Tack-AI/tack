@@ -144,6 +144,7 @@ mod tests {
                         timestamp: 5,
                     },
                     message: tack_agent_core::AgentMessage::user("hi"),
+                    legacy_id: None,
                     terminate: None,
                 },
             },

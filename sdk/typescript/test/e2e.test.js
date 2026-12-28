@@ -61,6 +61,21 @@ test("handshake advertises declared capabilities", async () => {
   b.end();
 });
 
+test("handshake accepts a 3.3 host without using the SDK's own constant", async () => {
+  const { a, b } = connect();
+  const host = createPeer({ input: a, output: b });
+  const run = echoPlugin().run({ input: b, output: a });
+  const result = await host.call("initialize", {
+    ...initParams(),
+    protocolVersion: "3.3.0",
+  });
+  assert.equal(result.plugin.name, "test-plugin");
+  await host.call("shutdown");
+  await run;
+  a.end();
+  b.end();
+});
+
 test("handshake rejects an incompatible host version", async () => {
   const { a, b } = connect();
   const host = createPeer({ input: a, output: b });
@@ -210,7 +225,7 @@ test("plugin appends custom session entries", async () => {
     handler: {
       async handleRequest(method, params) {
         hostRequests.push({ method, params });
-        if (method === "session/appendEntry") return null;
+        if (method === "session/appendEntry" || method === "session/appendUsage") return null;
         throw new PeerError(-32601, `unknown ${method}`);
       },
     },
@@ -225,6 +240,20 @@ test("plugin appends custom session entries", async () => {
       async (_params, cx) => {
         await cx.host.appendEntry("example.custom", { value: 42 });
         await cx.host.appendEntry("example.empty");
+        await cx.host.appendUsage({
+          kind: "subagent",
+          provider: "openai",
+          model: "child-model",
+          usage: {
+            input: 10,
+            output: 20,
+            cacheRead: 30,
+            cacheWrite: 40,
+            totalTokens: 100,
+            cost: { input: 0.1, output: 0.2, cacheRead: 0.3, cacheWrite: 0.4, total: 1 },
+          },
+          note: "reviewer",
+        });
         return textOutput("appended");
       },
     )
@@ -242,6 +271,23 @@ test("plugin appends custom session entries", async () => {
       params: { customType: "example.custom", data: { value: 42 } },
     },
     { method: "session/appendEntry", params: { customType: "example.empty" } },
+    {
+      method: "session/appendUsage",
+      params: {
+        kind: "subagent",
+        provider: "openai",
+        model: "child-model",
+        usage: {
+          input: 10,
+          output: 20,
+          cacheRead: 30,
+          cacheWrite: 40,
+          totalTokens: 100,
+          cost: { input: 0.1, output: 0.2, cacheRead: 0.3, cacheWrite: 0.4, total: 1 },
+        },
+        note: "reviewer",
+      },
+    },
   ]);
   await host.call("shutdown");
   await run;

@@ -38,6 +38,8 @@ impl crate::provider::Provider for OpenAiCompletionsProvider {
 #[cfg(test)]
 pub(crate) fn generic_model(provider: &str, base_url: &str) -> Model {
     Model {
+        rank: None,
+        label: None,
         id: "test-model".into(),
         name: "test-model".into(),
         api: "openai-completions".into(),

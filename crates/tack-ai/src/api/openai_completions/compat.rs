@@ -4,15 +4,13 @@ use serde_json::{Value, json};
 use crate::types::Model;
 
 pub(crate) const REASONING_FIELDS: [&str; 3] = ["reasoning_content", "reasoning", "reasoning_text"];
-/// Port of TS `isOpenAIReasoningDetail`.
+/// Port of TS `isOpenAIReasoningDetail`: strict validation for persisted
+/// replay data.
 pub(crate) fn is_openai_reasoning_detail(detail: &Value) -> bool {
     let Some(obj) = detail.as_object() else {
         return false;
     };
-    let common = obj.get("id").is_none_or(|v| v.is_null() || v.is_string())
-        && obj.get("format").is_none_or(Value::is_string)
-        && obj.get("index").is_none_or(Value::is_number);
-    if !common {
+    if !has_valid_common_reasoning_detail_fields(obj) {
         return false;
     }
     match obj.get("type").and_then(Value::as_str) {
@@ -26,6 +24,36 @@ pub(crate) fn is_openai_reasoning_detail(detail: &Value) -> bool {
         }
         _ => false,
     }
+}
+
+fn has_valid_common_reasoning_detail_fields(obj: &serde_json::Map<String, Value>) -> bool {
+    obj.get("id").is_none_or(|v| v.is_null() || v.is_string())
+        && obj.get("format").is_none_or(Value::is_string)
+        && obj.get("index").is_none_or(Value::is_number)
+}
+
+/// Validates a streamed wire delta. OpenRouter/Bifrost emit Claude's final
+/// signature as `reasoning.text` with missing or null text; normalize only
+/// that wire form. Persisted replay data continues to use the strict
+/// validator above.
+pub(crate) fn parse_openai_reasoning_detail(detail: &Value) -> Option<Value> {
+    if is_openai_reasoning_detail(detail) {
+        return Some(detail.clone());
+    }
+    let obj = detail.as_object()?;
+    if has_valid_common_reasoning_detail_fields(obj)
+        && obj.get("type").and_then(Value::as_str) == Some("reasoning.text")
+        && obj.get("text").is_none_or(Value::is_null)
+        && obj
+            .get("signature")
+            .and_then(Value::as_str)
+            .is_some_and(|signature| !signature.is_empty())
+    {
+        let mut normalized = detail.clone();
+        normalized["text"] = json!("");
+        return Some(normalized);
+    }
+    None
 }
 
 /// Port of TS `parseOpenAIReasoningDetails`: a thinking signature holding a
@@ -148,15 +176,22 @@ fn fill_missing_common_reasoning_detail_fields(target: &mut Value, source: &Valu
 }
 
 /// Port of TS `appendOpenAIReasoningDetail`: OpenRouter streams
-/// `reasoning_details` as deltas — consecutive text/summary entries merge
-/// into logical entries, while encrypted entries stay opaque and discrete.
+/// `reasoning_details` as deltas — consecutive text/summary entries for the
+/// same index merge into logical entries, while different indexes and
+/// encrypted entries stay discrete.
 pub(crate) fn append_openai_reasoning_detail(details: &mut Vec<Value>, detail: Value) {
+    let same_index = details.last().is_some_and(|last| {
+        detail.get("index").is_none()
+            || last.get("index").is_none()
+            || last.get("index") == detail.get("index")
+    });
     let merge_field = match detail.get("type").and_then(Value::as_str) {
         Some("reasoning.text") => Some("text"),
         Some("reasoning.summary") => Some("summary"),
         _ => None,
     };
     if let Some(field) = merge_field
+        && same_index
         && let Some(last) = details.last_mut()
         && last.get("type").and_then(Value::as_str) == detail.get("type").and_then(Value::as_str)
         && let (Some(a), Some(b)) = (
@@ -171,7 +206,10 @@ pub(crate) fn append_openai_reasoning_detail(details: &mut Vec<Value>, detail: V
                 .get("signature")
                 .and_then(Value::as_str)
                 .is_some_and(|s| !s.is_empty())
-            && let Some(sig) = detail.get("signature").and_then(Value::as_str)
+            && let Some(sig) = detail
+                .get("signature")
+                .and_then(Value::as_str)
+                .filter(|signature| !signature.is_empty())
         {
             last["signature"] = json!(sig);
         }
@@ -486,6 +524,8 @@ mod tests {
 
     fn test_model(provider: &str, base_url: &str, compat: Option<Value>) -> Model {
         Model {
+            rank: None,
+            label: None,
             id: "m".into(),
             name: "m".into(),
             api: "openai-completions".into(),
@@ -608,5 +648,80 @@ mod tests {
                 }),
             ]
         );
+    }
+
+    #[test]
+    fn wire_reasoning_text_normalizes_signature_only_but_storage_stays_strict() {
+        for wire in [
+            json!({
+                "type": "reasoning.text",
+                "signature": "sha256:late-signature",
+                "format": "anthropic-claude-v1",
+                "index": 0,
+            }),
+            json!({
+                "type": "reasoning.text",
+                "text": null,
+                "signature": "sha256:late-signature",
+                "format": "anthropic-claude-v1",
+                "index": 0,
+            }),
+        ] {
+            let normalized = parse_openai_reasoning_detail(&wire).unwrap();
+            assert_eq!(normalized["text"], json!(""));
+            assert!(is_openai_reasoning_detail(&normalized));
+            // A text-less stored entry is not silently repaired on replay.
+            assert!(parse_openai_reasoning_details(Some(&json!([wire]).to_string())).is_none());
+        }
+
+        assert!(
+            parse_openai_reasoning_detail(&json!({
+                "type": "reasoning.text",
+                "signature": "",
+            }))
+            .is_none()
+        );
+        assert!(
+            parse_openai_reasoning_detail(&json!({
+                "type": "reasoning.text",
+                "text": 42,
+                "signature": "sha256:not-text-less",
+            }))
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn reasoning_detail_deltas_with_different_indexes_stay_separate() {
+        let mut details = Vec::new();
+        for delta in [
+            json!({
+                "type": "reasoning.text",
+                "text": "",
+                "signature": "S0",
+                "format": "anthropic-claude-v1",
+                "index": 0,
+            }),
+            json!({
+                "type": "reasoning.text",
+                "text": "Checking the calendar.",
+                "format": "anthropic-claude-v1",
+                "index": 1,
+            }),
+            json!({
+                "type": "reasoning.text",
+                "text": "",
+                "signature": "S1",
+                "format": "anthropic-claude-v1",
+                "index": 1,
+            }),
+        ] {
+            append_openai_reasoning_detail(&mut details, delta);
+        }
+
+        assert_eq!(details.len(), 2);
+        assert_eq!(details[0]["signature"], json!("S0"));
+        assert_eq!(details[1]["text"], json!("Checking the calendar."));
+        assert_eq!(details[1]["signature"], json!("S1"));
     }
 }

@@ -218,7 +218,7 @@ fn json_opt_string(value: &Value, key: &str) -> Option<String> {
 fn index_kind(record_type: &str, value: &Value) -> IndexKind {
     match record_type {
         "message" => IndexKind::Message,
-        "custom" => IndexKind::Custom,
+        "custom" | "usage" => IndexKind::Custom,
         "custom_message" => IndexKind::CustomMessage,
         "context_edit" if json_str(value, "targetId").is_some_and(|id| !id.is_empty()) => {
             IndexKind::ContextEdit
@@ -296,7 +296,7 @@ fn legacy_entry_usage(record_type: &str, value: &Value) -> Option<Usage> {
                 return None;
             }
         }
-        "compaction" | "branch_summary" => value.get("usage")?,
+        "compaction" | "branch_summary" | "usage" => value.get("usage")?,
         _ => return None,
     };
     serde_json::from_value(usage_value.clone()).ok()
@@ -687,6 +687,7 @@ fn materialize_entry(
         SessionEntry::Message { message, .. } => V4Entry::Message {
             base,
             message: message.clone(),
+            legacy_id: Some(indexed.legacy_id.clone()),
             terminate: None,
         },
         SessionEntry::CustomMessage {
@@ -704,6 +705,7 @@ fn materialize_entry(
                 details: details.clone(),
                 timestamp: lenient_timestamp_millis(timestamp).unwrap_or(fallback_ts),
             }),
+            legacy_id: Some(indexed.legacy_id.clone()),
             base,
             terminate: None,
         },
@@ -768,6 +770,43 @@ fn materialize_entry(
                 details,
                 usage: usage.clone(),
                 from_hook: from_hook.unwrap_or(false),
+            }
+        }
+        SessionEntry::Usage {
+            kind,
+            provider,
+            model,
+            usage,
+            note,
+            child_session,
+            ..
+        } => {
+            let child_session = match child_session {
+                Some(child) => Some(crate::UsageAttribution {
+                    session_id: child.session_id.clone(),
+                    entry_id: if index.by_legacy_id.contains_key(&child.entry_id) {
+                        index
+                            .resolve(Some(&child.entry_id))?
+                            .unwrap_or_else(|| child.entry_id.clone())
+                    } else {
+                        // Parent and child are separate session files: an
+                        // external child id must survive unchanged.
+                        child.entry_id.clone()
+                    },
+                }),
+                None => None,
+            };
+            V4Entry::Custom {
+                base,
+                custom_type: crate::v4_bridge::CT_USAGE.to_string(),
+                data: Some(serde_json::json!({
+                    "kind": kind,
+                    "provider": provider,
+                    "model": model,
+                    "usage": usage,
+                    "note": note,
+                    "childSession": child_session,
+                })),
             }
         }
         SessionEntry::Custom {

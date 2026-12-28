@@ -137,7 +137,7 @@ impl TuiApp {
 
     /// Plugin session methods (tack-RPC v3 `session/*`), executed on the
     /// TUI main loop. The v3 surface is deliberately small: session/get,
-    /// session/sendUserMessage, and session/appendEntry.
+    /// session/sendUserMessage, session/appendEntry, and session/appendUsage.
     async fn handle_ext_session_method(
         &mut self,
         method: &str,
@@ -184,10 +184,49 @@ impl TuiApp {
                     .and_then(serde_json::Value::as_str)
                     .filter(|value| !value.is_empty())
                     .ok_or("session/appendEntry needs a non-empty {customType}")?;
-                self.state
-                    .session
-                    .append_custom_entry(custom_type, params.get("data").cloned())
-                    .map_err(|e| e.to_string())?;
+                if let Some(session) = self.run_session.clone() {
+                    session
+                        .lock()
+                        .await
+                        .append_custom_entry(custom_type, params.get("data").cloned())
+                        .map_err(|e| e.to_string())?;
+                } else {
+                    self.state
+                        .session
+                        .append_custom_entry(custom_type, params.get("data").cloned())
+                        .map_err(|e| e.to_string())?;
+                }
+                Ok(serde_json::Value::Null)
+            }
+            "session/appendUsage" => {
+                let record = crate::ext_headless::validate_session_usage(params)?;
+                if let Some(session) = self.run_session.clone() {
+                    session
+                        .lock()
+                        .await
+                        .append_usage(
+                            &record.kind,
+                            &record.provider,
+                            &record.model,
+                            record.usage.clone(),
+                            record.note,
+                        )
+                        .map_err(|e| e.to_string())?;
+                } else {
+                    self.state
+                        .session
+                        .append_usage(
+                            &record.kind,
+                            &record.provider,
+                            &record.model,
+                            record.usage.clone(),
+                            record.note,
+                        )
+                        .map_err(|e| e.to_string())?;
+                }
+                // A usage entry is accounting metadata, never a transcript
+                // item. Refresh only the footer accumulators.
+                self.handle_external_usage_recorded(&record.usage);
                 Ok(serde_json::Value::Null)
             }
             other => Err(format!("unknown session method {other}")),

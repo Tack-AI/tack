@@ -4,6 +4,81 @@ All notable changes to Tack are documented here. The format follows
 `## [x.y.z]` version headers so `/changelog` and the startup "what's new"
 notice can parse entries (same convention as TS pi).
 
+## [Unreleased]
+
+### Added
+
+- **pi-ai 1.12 model catalog**: 1,762 chat models across 42 providers
+  (was 1,662 across 41), including Claude Opus/Sonnet 5.6 and GPT-6.3 Astra.
+  The deterministic `scripts/refresh-catalog.py` converter skips classifier,
+  image, and unsupported-protocol entries explicitly. Model metadata now
+  supports `label` and `rank` in `models.json`, runtime providers, catalog
+  refresh, `/model`, and `tack models`.
+- **Actionable deferred-tool errors and current-model identity**: directly
+  calling a known deferred tool explains that `tool_search` must activate it
+  first. Every request also carries a late `<model>` section with the active
+  model's name/id/provider, updated on model switches and fallback without
+  changing the stable prompt prefix.
+- **External usage accounting**: tack-RPC 3.3 adds `session/appendUsage` to
+  the Rust, TypeScript, and Python SDKs. Extensions and built-in foreground/
+  background subagents can record model usage outside LLM context; v3 `usage`
+  entries, the v4 usage ledger, footer, `/session`, HTML export, and `tack
+  stats` all include it without double counting. Built-in subagents attach
+  message-level `childSession` attribution so their independent session files
+  do not get charged a second time in cross-session stats.
+- **Markdown file links and MCP config schema**: existing relative/absolute
+  file paths open as OSC 8 `file://` links, with line/column suffix handling
+  and `markdown.showLinkUrls` (also editable in `/settings`). `tack mcp
+  schema` prints the embedded `mcp.json` JSON Schema, including stdio, HTTP,
+  legacy SSE, and project override-only entries.
+- **llama.cpp template thinking levels**: `chat_template_caps` effort levels
+  drive `/thinking` and `chat_template_kwargs`, preserving discovered levels
+  for sleeping/unloaded models.
+- **Faster long-prompt and streaming rendering**: Editor reuses unchanged
+  layouts and materializes only visible rows; streaming frames are paced by
+  recent render cost while interactive frames stay responsive.
+
+### Changed
+
+- **Read image results name their source**: each image result now includes
+  the file path and, when a compatibility spelling was used, the actual
+  spelling found.
+- **Protocol version**: tack-RPC is now 3.3.0 (3.x peers with an older minor
+  remain compatible).
+
+### Fixed
+
+- **File tools preserve real paths**: a leading `@` and Unicode spaces are no
+  longer stripped or normalized. Reads try the exact path first, then macOS
+  NFD/screenshot/curly-apostrophe/plain-space variants; writes always use the
+  path as supplied. `file://` URLs are decoded safely, including per-segment
+  percent-encoded compatibility variants.
+- **Provider streaming and retry correctness**: preserve signature-only and
+  differently indexed `reasoning_details`, accept URL-safe Gemini thought
+  signatures, handle OpenRouter `native_finish_reason`, keep Codex WebSocket
+  continuation when `max_output_tokens` changes, and add the latest Google,
+  gateway, Bedrock, and OpenCode Go retry/overflow classifications. Groq
+  models now explicitly disable strict tool schemas.
+- **Claude strict tool fallback**: `strict: "prefer"` downgrades after
+  schema/strict-limit rejections and `schema_enforcement_failed`, with a
+  bounded per-session memory; `strict: "require"` still fails.
+- **Gemini compat metadata**: `thinkingConfig` and `requiresToolCallId`
+  override model-ID inference for custom and rolling-alias models.
+- **Editor layout correctness**: resize no longer reuses another width's
+  wrapping, and cursor-specific wrap counts cannot drop text or following
+  lines.
+
+### Security
+
+- **Radius credentials are bound to their issuing gateway**: changing
+  `RADIUS_GATEWAY_URL` no longer forwards the previous gateway's access or
+  refresh token to the new one; sign-in is required instead. Legacy
+  credentials gain the binding on their next successful refresh.
+
+- **Dependency security**: `wasmtime`/`wasmtime-wasi`/`wiggle` are upgraded
+  to 50.0.5, covering RUSTSEC-2026-0691, RUSTSEC-2026-0692, and
+  RUSTSEC-2026-0693.
+
 ## [1.0.25] - 2026-12-27
 
 ### Changed

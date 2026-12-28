@@ -13,6 +13,8 @@
 //! correct state. The migration ([`crate::v4::migrate`]) produces the
 //! same shapes, so there is exactly one read path.
 
+use std::collections::HashMap;
+
 use serde_json::{Value, json};
 use tack_agent_core::{AgentMessage, CustomAgentMessage};
 
@@ -33,6 +35,7 @@ pub(crate) const CT_THINKING_LEVEL_CHANGE: &str = "thinking_level_change";
 pub(crate) const CT_SESSION_INFO: &str = "session_info";
 pub(crate) const CT_LABEL: &str = "label";
 pub(crate) const CT_CONTEXT_EDIT: &str = "context_edit";
+pub(crate) const CT_USAGE: &str = "usage";
 
 /// The branch every SessionManager-driven session writes to.
 pub(crate) const MAIN_BRANCH: &str = "main";
@@ -50,6 +53,7 @@ pub(crate) fn session_entry_to_v4(entry: &SessionEntry) -> V4Entry {
         SessionEntry::Message { message, .. } => V4Entry::Message {
             base,
             message: message.clone(),
+            legacy_id: None,
             terminate: None,
         },
         SessionEntry::CustomMessage {
@@ -68,6 +72,7 @@ pub(crate) fn session_entry_to_v4(entry: &SessionEntry) -> V4Entry {
                 details: details.clone(),
                 timestamp: iso_to_millis(timestamp).unwrap_or(0),
             }),
+            legacy_id: None,
             terminate: None,
         },
         SessionEntry::Compaction {
@@ -103,6 +108,26 @@ pub(crate) fn session_entry_to_v4(entry: &SessionEntry) -> V4Entry {
             details: details.clone(),
             usage: usage.clone(),
             from_hook: from_hook.unwrap_or(false),
+        },
+        SessionEntry::Usage {
+            kind,
+            provider,
+            model,
+            usage,
+            note,
+            child_session,
+            ..
+        } => V4Entry::Custom {
+            base,
+            custom_type: CT_USAGE.to_string(),
+            data: Some(json!({
+                "kind": kind,
+                "provider": provider,
+                "model": model,
+                "usage": usage,
+                "note": note,
+                "childSession": child_session,
+            })),
         },
         SessionEntry::Custom {
             custom_type, data, ..
@@ -261,6 +286,40 @@ fn custom_back(
         return fallback();
     };
     match custom_type {
+        CT_USAGE => {
+            let child_session = match data.get("childSession") {
+                Some(serde_json::Value::Null) | None => None,
+                Some(value) => match serde_json::from_value(value.clone()) {
+                    Ok(attribution) => Some(attribution),
+                    Err(_) => return fallback(),
+                },
+            };
+            let parsed = (
+                data.get("kind").and_then(Value::as_str),
+                data.get("provider").and_then(Value::as_str),
+                data.get("model").and_then(Value::as_str),
+                data.get("usage"),
+            );
+            match parsed {
+                (Some(kind), Some(provider), Some(model), Some(usage)) => {
+                    match serde_json::from_value(usage.clone()) {
+                        Ok(usage) => SessionEntry::Usage {
+                            id,
+                            parent_id,
+                            timestamp,
+                            kind: kind.to_string(),
+                            provider: provider.to_string(),
+                            model: model.to_string(),
+                            usage,
+                            note: data.get("note").and_then(Value::as_str).map(str::to_string),
+                            child_session,
+                        },
+                        Err(_) => fallback(),
+                    }
+                }
+                _ => fallback(),
+            }
+        }
         CT_MODEL_CHANGE => {
             match (
                 data.get("provider").and_then(Value::as_str),
@@ -446,6 +505,7 @@ pub(crate) fn live_append_writes(
         SessionEntry::Compaction { usage, .. } | SessionEntry::BranchSummary { usage, .. } => {
             usage.as_ref()
         }
+        SessionEntry::Usage { usage, .. } => Some(usage),
         _ => None,
     };
     if let Some(usage) = usage {
@@ -454,7 +514,23 @@ pub(crate) fn live_append_writes(
             usage: usage.clone(),
             entry_id: Some(entry.id().to_string()),
             adjustment: false,
-            details: None,
+            details: match entry {
+                SessionEntry::Usage {
+                    kind,
+                    provider,
+                    model,
+                    note,
+                    child_session,
+                    ..
+                } => Some(json!({
+                    "source": kind,
+                    "provider": provider,
+                    "model": model,
+                    "note": note,
+                    "childSession": child_session,
+                })),
+                _ => None,
+            },
         });
     }
     writes
@@ -470,6 +546,8 @@ pub struct V4FileScan {
     pub header: V4Header,
     /// Entries in commit order, mapped back to v3-shaped session entries.
     pub entries: Vec<SessionEntry>,
+    /// Migrated assistant entry id → original v3 id, for usage deduplication.
+    pub legacy_entry_ids: HashMap<String, String>,
     /// Usage ledger rows in commit order.
     pub usage_rows: Vec<V4UsageRow>,
     /// Current session-name value, if any.
@@ -624,6 +702,7 @@ pub fn scan_v4_file_content(content: &str) -> Option<V4FileScan> {
         entries: Vec::new(),
         usage_rows: Vec::new(),
         session_name: None,
+        legacy_entry_ids: HashMap::new(),
     };
     for raw in lines {
         let trimmed = raw.trim();
@@ -648,6 +727,15 @@ pub fn scan_v4_file_content(content: &str) -> Option<V4FileScan> {
         for write in writes {
             match write {
                 V4Write::Entry { entry } => {
+                    if let V4Entry::Message {
+                        base,
+                        legacy_id: Some(legacy_id),
+                        ..
+                    } = &entry
+                    {
+                        scan.legacy_entry_ids
+                            .insert(base.id.clone(), legacy_id.clone());
+                    }
                     scan.entries.push(v4_to_session_entry(&entry));
                 }
                 V4Write::Usage { row } => scan.usage_rows.push(row),

@@ -17,15 +17,17 @@ use tack_protocol::schemas::{Command, CommandResult, ModelRef, ServerEvent, Tran
 #[derive(Debug)]
 struct ScriptedProvider {
     scripts: Mutex<Vec<AssistantMessage>>,
+    contexts: Arc<Mutex<Vec<Context>>>,
 }
 
 impl Provider for ScriptedProvider {
     fn stream(
         &self,
         model: &Model,
-        _context: &Context,
+        context: &Context,
         _options: StreamOptions,
     ) -> tack_ai::AssistantMessageEventStream {
+        self.contexts.lock().unwrap().push(context.clone());
         let (sender, stream) = event_stream();
         let message = {
             let mut scripts = self.scripts.lock().unwrap();
@@ -67,6 +69,8 @@ impl Provider for ScriptedProvider {
 
 fn test_model() -> Model {
     Model {
+        rank: None,
+        label: None,
         id: "mock".into(),
         name: "Mock".into(),
         api: "anthropic-messages".into(),
@@ -94,9 +98,14 @@ async fn remote_session_over_tcp() {
     answer.usage.output = 5;
     answer.usage.total_tokens = 15;
 
-    let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider {
-        scripts: Mutex::new(vec![answer]),
+    let mut second_answer = answer.clone();
+    second_answer.content = vec![ContentBlock::text("remote-second")];
+    let scripted = Arc::new(ScriptedProvider {
+        scripts: Mutex::new(vec![answer, second_answer]),
+        contexts: Default::default(),
     });
+    let contexts = scripted.contexts.clone();
+    let provider: Arc<dyn Provider> = scripted;
 
     // Hand-build a host with the scripted provider; serve on loopback.
     let agent_dir = tempfile::tempdir().unwrap();
@@ -204,11 +213,43 @@ async fn remote_session_over_tcp() {
             session_id: session_id.clone(),
             model: ModelRef {
                 provider: "anthropic".into(),
-                id: "mock".into(),
+                id: "claude-sonnet-5-6".into(),
             },
         })
         .await
         .unwrap();
+    client
+        .request(Command::Prompt {
+            session_id: session_id.clone(),
+            text: "second".into(),
+        })
+        .await
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while contexts.lock().unwrap().len() < 2 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "second request never started"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let second_prompt = {
+        let requests = contexts.lock().unwrap();
+        assert!(
+            requests[0]
+                .system_prompt
+                .as_deref()
+                .unwrap()
+                .contains("You are powered by the model Mock (id: mock, provider: anthropic).")
+        );
+        requests[1].system_prompt.clone().unwrap()
+    };
+    let selected = tack_ai::providers::builtin_model("anthropic", "claude-sonnet-5-6").unwrap();
+    assert!(
+        second_prompt.contains(&tack_agent_core::render_model_section(&selected)),
+        "second remote prompt: {second_prompt}"
+    );
+    assert!(!second_prompt.contains("You are powered by the model Mock "));
     // Unknown provider errors.
     client
         .request(Command::SetModel {
@@ -240,6 +281,7 @@ async fn remote_session_over_tcp() {
 async fn serve_requires_auth_token_when_configured() {
     let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider {
         scripts: Mutex::new(vec![]),
+        contexts: Default::default(),
     });
     // NOTE: this test never creates a session, so it must NOT touch the
     // process-global TACK_AGENT_DIR (it races remote_session_over_tcp).
@@ -298,6 +340,7 @@ async fn ext_server() -> (
 ) {
     let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider {
         scripts: Mutex::new(vec![]),
+        contexts: Default::default(),
     });
     let bridge = tack_app::remote::ext_bridge::RemoteExtBridge::new();
     let host = tack_app::remote::build_host(

@@ -1033,26 +1033,29 @@ impl TuiApp {
 
     /// /cost — token usage and cost breakdown by model, plus budget progress.
     pub(crate) fn command_cost(&mut self) {
-        // Per-model aggregation over the session's assistant messages.
+        // Per-model aggregation includes delegated/extension usage records;
+        // their provider/model identity is persisted even though they never
+        // become assistant transcript messages.
         let mut per_model: std::collections::BTreeMap<String, (u64, u64, u64, u64, f64)> =
             std::collections::BTreeMap::new();
         for entry in &self.state.session.build_session_path() {
-            if let tack_session::SessionEntry::Message {
-                message: tack_agent_core::AgentMessage::Assistant(a),
-                ..
-            } = entry
-            {
-                if a.usage.total_tokens == 0 {
-                    continue;
-                }
-                let key = a.model.clone();
-                let entry = per_model.entry(key).or_default();
-                entry.0 += a.usage.input;
-                entry.1 += a.usage.output;
-                entry.2 += a.usage.cache_read;
-                entry.3 += a.usage.cache_write;
-                entry.4 += a.usage.cost.total;
+            let (model, usage) = match entry {
+                tack_session::SessionEntry::Message {
+                    message: tack_agent_core::AgentMessage::Assistant(a),
+                    ..
+                } => (a.model.clone(), &a.usage),
+                tack_session::SessionEntry::Usage { model, usage, .. } => (model.clone(), usage),
+                _ => continue,
+            };
+            if usage.total_tokens == 0 {
+                continue;
             }
+            let entry = per_model.entry(model).or_default();
+            entry.0 += usage.input;
+            entry.1 += usage.output;
+            entry.2 += usage.cache_read;
+            entry.3 += usage.cache_write;
+            entry.4 += usage.cost.total;
         }
         let totals = self.state.session.session_totals();
 

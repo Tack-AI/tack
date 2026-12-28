@@ -91,6 +91,10 @@ pub enum V4Entry {
         base: V4EntryBase,
         /// The message payload.
         message: AgentMessage,
+        /// Original v3 id when this entry was migrated, used only for
+        /// cross-usage accounting. New v4 writes leave it unset.
+        #[serde(rename = "legacyId", skip_serializing_if = "Option::is_none")]
+        legacy_id: Option<String>,
         /// Upstream `terminate?: true` marker (lane-ending message).
         #[serde(skip_serializing_if = "Option::is_none")]
         terminate: Option<bool>,
@@ -165,6 +169,7 @@ impl V4Entry {
                 timestamp: 0,
             },
             message,
+            legacy_id: None,
             terminate: None,
         }
     }
@@ -541,6 +546,7 @@ mod tests {
                 timestamp: 42,
             },
             message: AgentMessage::user("hi"),
+            legacy_id: None,
             terminate: None,
         };
         let write = V4Write::Entry { entry };

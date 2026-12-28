@@ -118,8 +118,26 @@ pub(crate) struct RpcState {
     pub(crate) subagent_limits: Arc<crate::subagent_tool::SubagentLimits>,
 }
 
+#[derive(Clone)]
 struct RpcSessionEntryAppender {
     state: std::sync::Weak<Mutex<RpcState>>,
+}
+
+impl RpcSessionEntryAppender {
+    async fn emit_entry(&self, entry: tack_session::SessionEntry) -> Result<(), String> {
+        let entry = serde_json::to_value(entry).map_err(|e| e.to_string())?;
+        // Complete the write before answering the plugin. The session command
+        // awaits that answer, so its success response cannot overtake this
+        // event (a fire-and-forget event queue had no such ordering guarantee).
+        let line = json!({ "type": "entry_appended", "entry": entry });
+        let mut stdout = tokio::io::stdout();
+        stdout
+            .write_all(format!("{line}\n").as_bytes())
+            .await
+            .map_err(|e| e.to_string())?;
+        stdout.flush().await.map_err(|e| e.to_string())?;
+        Ok(())
+    }
 }
 
 #[async_trait::async_trait]
@@ -135,25 +153,90 @@ impl crate::ext_headless::HeadlessSessionEntryAppender for RpcSessionEntryAppend
                 .session
                 .append_custom_entry(&custom_type, data)
                 .map_err(|e| e.to_string())?;
-            let entry = state
+            state
                 .session
                 .entries()
                 .into_iter()
                 .find(|entry| entry.id() == id)
-                .ok_or_else(|| "appended session entry disappeared".to_string())?;
-            serde_json::to_value(entry).map_err(|e| e.to_string())?
+                .ok_or_else(|| "appended session entry disappeared".to_string())?
         };
-        // Complete the write before answering the plugin. The session command
-        // awaits that answer, so its success response cannot overtake this
-        // event (a fire-and-forget event queue had no such ordering guarantee).
-        let line = json!({ "type": "entry_appended", "entry": entry });
-        let mut stdout = tokio::io::stdout();
-        stdout
-            .write_all(format!("{line}\n").as_bytes())
-            .await
-            .map_err(|e| e.to_string())?;
-        stdout.flush().await.map_err(|e| e.to_string())?;
-        Ok(())
+        self.emit_entry(entry).await
+    }
+
+    async fn append_usage(
+        &self,
+        record: crate::ext_headless::SessionUsageRecord,
+    ) -> Result<(), String> {
+        let state = self
+            .state
+            .upgrade()
+            .ok_or_else(|| "RPC session is shutting down".to_string())?;
+        let entry = {
+            let mut state = state.lock().await;
+            let id = state
+                .session
+                .append_usage_attributed(
+                    &record.kind,
+                    &record.provider,
+                    &record.model,
+                    record.usage,
+                    record.note,
+                    record.attribution,
+                )
+                .map_err(|e| e.to_string())?;
+            state
+                .session
+                .entries()
+                .into_iter()
+                .find(|entry| entry.id() == id)
+                .ok_or_else(|| "appended session entry disappeared".to_string())?
+        };
+        self.emit_entry(entry).await
+    }
+}
+
+/// Detached RPC children keep their parent identity: a later new/switch
+/// session command must not redirect their usage into an unrelated file.
+struct RpcSubagentUsageRecorder {
+    state: std::sync::Weak<Mutex<RpcState>>,
+    session_id: String,
+}
+
+#[async_trait::async_trait]
+impl crate::subagent_tool::SubagentUsageRecorder for RpcSubagentUsageRecorder {
+    async fn record_subagent_usage(
+        &self,
+        provider: &str,
+        model: &str,
+        usage: tack_ai::Usage,
+        note: Option<String>,
+        attribution: Option<tack_session::UsageAttribution>,
+    ) -> Result<(), String> {
+        let state = self
+            .state
+            .upgrade()
+            .ok_or_else(|| "RPC session is shutting down".to_string())?;
+        let entry = {
+            let mut state = state.lock().await;
+            if state.session.session_id() != self.session_id {
+                return Err("subagent parent session is no longer active".to_string());
+            }
+            let id = state
+                .session
+                .append_usage_attributed("subagent", provider, model, usage, note, attribution)
+                .map_err(|e| e.to_string())?;
+            state
+                .session
+                .entries()
+                .into_iter()
+                .find(|entry| entry.id() == id)
+                .ok_or_else(|| "appended session entry disappeared".to_string())?
+        };
+        RpcSessionEntryAppender {
+            state: self.state.clone(),
+        }
+        .emit_entry(entry)
+        .await
     }
 }
 
@@ -1623,15 +1706,17 @@ mod tests {
     #[derive(Debug, Default)]
     struct ScriptedProvider {
         scripts: std::sync::Mutex<Vec<tack_ai::AssistantMessage>>,
+        contexts: Arc<std::sync::Mutex<Vec<tack_ai::Context>>>,
     }
 
     impl Provider for ScriptedProvider {
         fn stream(
             &self,
             model: &tack_ai::Model,
-            _context: &tack_ai::Context,
+            context: &tack_ai::Context,
             _options: tack_ai::StreamOptions,
         ) -> tack_ai::AssistantMessageEventStream {
+            self.contexts.lock().unwrap().push(context.clone());
             let (sender, stream) = tack_ai::event_stream();
             let message = {
                 let mut scripts = self.scripts.lock().unwrap();
@@ -1666,6 +1751,8 @@ mod tests {
 
     fn test_model() -> tack_ai::Model {
         tack_ai::Model {
+            rank: None,
+            label: None,
             id: "mock".into(),
             name: "Mock".into(),
             api: "anthropic-messages".into(),
@@ -1732,6 +1819,7 @@ mod tests {
     fn test_provider(scripts: Vec<tack_ai::AssistantMessage>) -> Arc<dyn Provider> {
         Arc::new(ScriptedProvider {
             scripts: std::sync::Mutex::new(scripts),
+            contexts: Default::default(),
         })
     }
 
@@ -1778,6 +1866,59 @@ mod tests {
             )),
             "assistant message must be persisted: {messages:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn prompt_requests_name_the_current_model_after_a_switch() {
+        test_agent_dir();
+        let cwd = tempfile::tempdir().unwrap();
+        let state = make_state(cwd.path());
+        let scripted = Arc::new(ScriptedProvider {
+            scripts: std::sync::Mutex::new(vec![assistant_text("first"), assistant_text("second")]),
+            contexts: Default::default(),
+        });
+        let contexts = scripted.contexts.clone();
+        let provider: Arc<dyn Provider> = scripted;
+        let settings = Settings::default();
+
+        spawn_prompt(
+            &state,
+            &provider,
+            &settings,
+            test_auth(),
+            vec!["one".into()],
+            Vec::new(),
+            false,
+        )
+        .await;
+        wait_for_run_end(&state).await;
+        let mut next_model = test_model();
+        next_model.id = "mock-two".into();
+        next_model.name = "Mock Two".into();
+        state.lock().await.model = next_model;
+        spawn_prompt(
+            &state,
+            &provider,
+            &settings,
+            test_auth(),
+            vec!["two".into()],
+            Vec::new(),
+            false,
+        )
+        .await;
+        wait_for_run_end(&state).await;
+
+        let contexts = contexts.lock().unwrap();
+        assert_eq!(contexts.len(), 2);
+        let first = contexts[0].system_prompt.as_deref().unwrap();
+        let second = contexts[1].system_prompt.as_deref().unwrap();
+        assert!(
+            first.contains("You are powered by the model Mock (id: mock, provider: anthropic).")
+        );
+        assert!(second.contains(
+            "<model>\nYou are powered by the model Mock Two (id: mock-two, provider: anthropic).\n</model>"
+        ));
+        assert!(!second.contains("model Mock ("));
     }
 
     /// Regression: new_session during a run cancelled the old run but its

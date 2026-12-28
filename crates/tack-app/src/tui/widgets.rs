@@ -7,7 +7,7 @@
 use tack_ext::rpc3::{
     ListPanelItem, ListPanelState, MarkdownPanelState, StatusLineState, StatusStyle, WidgetKind,
 };
-use tack_tui::components::markdown::render_markdown;
+use tack_tui::components::markdown::{MarkdownOptions, render_markdown_with_options};
 use tack_tui::{Line, Span, Style};
 
 use super::*;
@@ -24,8 +24,8 @@ pub(crate) const PANEL_MAX_BODY: usize = 10;
 pub struct PanelUi {
     pub selected: usize,
     pub scroll: usize,
-    /// Markdown render cache keyed by (widget rev, width).
-    md_cache: Option<(u64, u16, Vec<Line>)>,
+    /// Markdown render cache keyed by (widget rev, width, link options).
+    md_cache: Option<(u64, u16, u64, Vec<Line>)>,
 }
 
 /// Map a plugin-declared status style onto theme colors.
@@ -101,11 +101,18 @@ impl TuiApp {
             ext_panels_hidden,
             ext_panel_focus,
             theme,
+            state,
+            settings,
             ..
         } = self;
         if *ext_panels_hidden {
             return out;
         }
+        let markdown_options = MarkdownOptions {
+            cwd: Some(state.session.cwd()),
+            hyperlinks: tack_tui::terminal::Capabilities::detect().hyperlinks,
+            show_link_urls: settings.show_link_urls,
+        };
         for widget in extensions.widgets() {
             if widget.spec.r#type == WidgetKind::StatusLineSegment || !widget.visible {
                 continue;
@@ -127,9 +134,14 @@ impl TuiApp {
             }
             out.push(header);
             match widget.spec.r#type {
-                WidgetKind::MarkdownPanel => {
-                    render_markdown_panel(theme, ext_panel_ui, widget, &mut out, width)
-                }
+                WidgetKind::MarkdownPanel => render_markdown_panel(
+                    theme,
+                    ext_panel_ui,
+                    widget,
+                    &mut out,
+                    width,
+                    markdown_options,
+                ),
                 WidgetKind::ListPanel => {
                     render_list_panel(theme, ext_panel_ui, widget, &mut out, width)
                 }
@@ -256,20 +268,32 @@ fn render_markdown_panel(
     widget: &WidgetEntry,
     out: &mut Vec<Line>,
     width: u16,
+    markdown_options: MarkdownOptions<'_>,
 ) {
     let markdown = parse_state::<MarkdownPanelState>(widget)
         .map(|s| s.markdown)
         .unwrap_or_default();
     let ui = panel_ui.entry(widget.key.clone()).or_default();
-    let stale = !matches!(&ui.md_cache, Some((rev, w, _)) if *rev == widget.rev && *w == width);
+    let options_key = markdown_options.cache_key();
+    let stale = !matches!(&ui.md_cache, Some((rev, w, key, _)) if *rev == widget.rev && *w == width && *key == options_key);
     if stale {
-        let lines = render_markdown(&markdown, width as usize, &theme.markdown);
-        ui.md_cache = Some((widget.rev, width, lines));
+        let lines = render_markdown_with_options(
+            &markdown,
+            width as usize,
+            &theme.markdown,
+            markdown_options,
+            None,
+        );
+        ui.md_cache = Some((widget.rev, width, options_key, lines));
     }
-    let total = ui.md_cache.as_ref().map(|(_, _, l)| l.len()).unwrap_or(0);
+    let total = ui
+        .md_cache
+        .as_ref()
+        .map(|(_, _, _, lines)| lines.len())
+        .unwrap_or(0);
     ui.scroll = ui.scroll.min(total.saturating_sub(PANEL_MAX_BODY));
     let scroll = ui.scroll;
-    if let Some((_, _, lines)) = &ui.md_cache {
+    if let Some((_, _, _, lines)) = &ui.md_cache {
         out.extend(lines.iter().skip(scroll).take(PANEL_MAX_BODY).cloned());
     }
     if total > PANEL_MAX_BODY {

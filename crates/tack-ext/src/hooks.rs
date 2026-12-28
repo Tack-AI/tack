@@ -471,6 +471,8 @@ mod tests {
 
     fn test_model() -> tack_ai::Model {
         tack_ai::Model {
+            rank: None,
+            label: None,
             id: "mock".to_string(),
             name: "Mock".to_string(),
             api: "mock".to_string(),

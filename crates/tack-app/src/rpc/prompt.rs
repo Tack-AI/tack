@@ -142,6 +142,10 @@ pub(crate) async fn prepare_prompt(
             )
             .with_background(state_guard.background.clone())
             .with_shared_limits(state_guard.subagent_limits.clone())
+            .with_usage_recorder(Arc::new(super::RpcSubagentUsageRecorder {
+                state: Arc::downgrade(state),
+                session_id: session_id.clone(),
+            }))
             .with_plugin_inheritance(settings.subagents_inherit_plugins)
             .with_extension_hooks(ext_hooks)
             .with_extension_tools(ext_tools);
@@ -314,6 +318,7 @@ pub(crate) async fn prepare_prompt(
         &agent_dir,
         settings,
         None,
+        Some(&model),
         &selected_tools,
         &crate::cli_flags::CliFlags::default(),
     );
@@ -496,6 +501,10 @@ pub(crate) async fn prepare_prompt(
         temperature: None,
         session_id: Some(session_id),
         cache_retention: settings.cache_retention_mode(),
+        missing_tool_error: crate::cli_flags::deferred_tool_missing_error(
+            &tool_pool,
+            &dynamic_tool_pool,
+        ),
         tool_pool,
         dynamic_tool_pool,
         retry_cancel: Some(retry_cancel),

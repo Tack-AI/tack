@@ -72,6 +72,8 @@ impl Provider for ScriptedProvider {
 
 fn test_model() -> Model {
     Model {
+        rank: None,
+        label: None,
         id: "mock".to_string(),
         name: "mock".to_string(),
         api: "mock".to_string(),
@@ -173,6 +175,7 @@ fn make_config(provider: Arc<dyn Provider>) -> AgentLoopConfig {
         fallback_models: vec![],
         tool_pool: vec![],
         dynamic_tool_pool: None,
+        missing_tool_error: None,
         retry_cancel: None,
     }
 }

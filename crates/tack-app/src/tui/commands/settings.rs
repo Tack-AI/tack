@@ -37,6 +37,7 @@ impl TuiApp {
                     "blockImages" => on(s.block_images),
                     "showImages" => on(s.show_images),
                     "showCacheMissNotices" => on(s.show_cache_miss_notices),
+                    "markdown.showLinkUrls" => on(s.show_link_urls),
                     "cacheRetention" => s.cache_retention.clone().unwrap_or_else(|| "short".into()),
                     "clearOnShrink" => on(s.clear_on_shrink),
                     "mermaid" => s.mermaid.clone().unwrap_or_else(|| "image".into()),
@@ -109,6 +110,7 @@ impl TuiApp {
                     | "blockImages"
                     | "showImages"
                     | "showCacheMissNotices"
+                    | "markdown.showLinkUrls"
                     | "clearOnShrink"
                     | "quietStartup"
             ) =>
@@ -155,6 +157,7 @@ impl TuiApp {
             | "blockImages"
             | "showImages"
             | "showCacheMissNotices"
+            | "markdown.showLinkUrls"
             | "clearOnShrink"
             | "quietStartup" => serde_json::Value::Bool(value == "on"),
             _ => serde_json::Value::String(value.to_string()),
@@ -191,6 +194,7 @@ impl TuiApp {
             "blockImages" => self.settings.block_images = value == "on",
             "showImages" => self.settings.show_images = value == "on",
             "showCacheMissNotices" => self.settings.show_cache_miss_notices = value == "on",
+            "markdown.showLinkUrls" => self.settings.show_link_urls = value == "on",
             "clearOnShrink" => self.settings.clear_on_shrink = value == "on",
             "mermaid" => self.settings.mermaid = Some(value.to_string()),
             "cacheRetention" => self.settings.cache_retention = Some(value.to_string()),
@@ -200,7 +204,11 @@ impl TuiApp {
         // Media-affecting settings take effect immediately.
         if matches!(
             key,
-            "showImages" | "mermaid" | "hideThinkingBlock" | "clearOnShrink"
+            "showImages"
+                | "mermaid"
+                | "hideThinkingBlock"
+                | "clearOnShrink"
+                | "markdown.showLinkUrls"
         ) {
             if key == "showImages" {
                 self.mermaid_enabled =

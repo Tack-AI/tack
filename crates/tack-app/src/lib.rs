@@ -61,6 +61,7 @@ pub mod mcp_oauth;
 #[cfg(feature = "ext")]
 pub mod mcp_plugin;
 pub mod mcp_sampling;
+pub mod mcp_schema;
 pub mod mcp_serve;
 pub mod mcp_startup;
 pub mod model;

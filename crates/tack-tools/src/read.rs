@@ -7,7 +7,7 @@ use serde_json::Value;
 use tack_agent_core::{AgentTool, AgentToolResult};
 use tokio_util::sync::CancellationToken;
 
-use crate::path_utils::resolve_read_path;
+use crate::path_utils::resolve_read_candidate;
 use crate::services::ToolServices;
 use crate::truncate::{DEFAULT_MAX_BYTES, format_size, truncate_head};
 
@@ -311,7 +311,9 @@ impl AgentTool for ReadTool {
             return Err("Operation aborted".to_string());
         }
 
-        let absolute = resolve_read_path(&params.path, &self.services.cwd);
+        let resolved = resolve_read_candidate(&params.path, &self.services.cwd);
+        let absolute = resolved.absolute_path;
+        let shown = resolved.spelling;
         let meta = std::fs::metadata(&absolute)
             .map_err(|e| format!("Could not read file: {}. {e}", params.path))?;
         if meta.is_dir() {
@@ -324,7 +326,7 @@ impl AgentTool for ReadTool {
         if let Some(mime) = detect_image_mime_type(&absolute) {
             if meta.len() > MAX_IMAGE_FILE_BYTES {
                 return Ok(AgentToolResult::text(format!(
-                    "Read image file [{mime}]\n[Image omitted: file is {}, exceeds the {} limit.]",
+                    "Read image file {shown} [{mime}]\n[Image omitted: file is {}, exceeds the {} limit.]",
                     format_size(meta.len() as usize),
                     format_size(MAX_IMAGE_FILE_BYTES as usize)
                 )));
@@ -345,10 +347,10 @@ impl AgentTool for ReadTool {
             }
             let Some(processed) = processed else {
                 return Ok(AgentToolResult::text(format!(
-                    "Read image file [{mime}]\n[Image omitted: could not be processed/resized below the inline image size limit.]"
+                    "Read image file {shown} [{mime}]\n[Image omitted: could not be processed/resized below the inline image size limit.]"
                 )));
             };
-            let mut note = format!("Read image file [{}]", processed.mime_type);
+            let mut note = format!("Read image file {shown} [{}]", processed.mime_type);
             if let Some(extra) = processed.note {
                 note.push_str(&format!("\n{extra}"));
             }
@@ -418,7 +420,7 @@ impl AgentTool for ReadTool {
             format!(
                 "[Line {start_line_display} is {first_line_size}, exceeds {} limit. Use bash: sed -n '{start_line_display}p' {} | head -c {DEFAULT_MAX_BYTES}]",
                 format_size(DEFAULT_MAX_BYTES),
-                params.path
+                shown
             )
         } else if truncation.truncated {
             let end_line_display = start_line_display + truncation.output_lines - 1;

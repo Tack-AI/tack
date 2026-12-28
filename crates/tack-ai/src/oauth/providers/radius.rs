@@ -29,6 +29,59 @@ pub fn gateway() -> String {
         .to_string()
 }
 
+/// Canonical issuing origin persisted with every new Radius credential.
+fn gateway_origin(gateway: &str) -> Result<String, OAuthError> {
+    let lower = gateway.to_ascii_lowercase();
+    let normalized = if lower.starts_with("http://") || lower.starts_with("https://") {
+        gateway.to_string()
+    } else {
+        format!("https://{gateway}")
+    };
+    let url = reqwest::Url::parse(&normalized)
+        .map_err(|e| OAuthError::Other(format!("invalid Radius gateway URL: {e}")))?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return Err(OAuthError::Other(
+            "invalid Radius gateway URL: expected an HTTP(S) origin".to_string(),
+        ));
+    }
+    Ok(url.origin().ascii_serialization())
+}
+
+/// Reject a credential issued by another gateway before its refresh or access
+/// token can be exposed to the currently configured gateway. Credentials
+/// written before the `gateway` extra existed are accepted for compatibility;
+/// a successful refresh records the issuer and closes that gap.
+pub fn assert_credential_gateway(
+    credential: &OAuthCredential,
+    gateway: &str,
+) -> Result<(), OAuthError> {
+    let origin = gateway_origin(gateway)?;
+    let Some(issuer) = credential.extras.get("gateway") else {
+        return Ok(());
+    };
+    if issuer.as_str() == Some(origin.as_str()) {
+        return Ok(());
+    }
+    let issuer = issuer
+        .as_str()
+        .map(str::to_string)
+        .unwrap_or_else(|| "an invalid gateway".to_string());
+    Err(OAuthError::Other(format!(
+        "This Radius sign-in is from {issuer}, not {origin}. Sign in to Radius again."
+    )))
+}
+
+fn with_gateway(
+    mut credential: OAuthCredential,
+    gateway: &str,
+) -> Result<OAuthCredential, OAuthError> {
+    credential.extras.insert(
+        "gateway".to_string(),
+        Value::String(gateway_origin(gateway)?),
+    );
+    Ok(credential)
+}
+
 fn params(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
     pairs
         .iter()
@@ -111,9 +164,10 @@ impl OAuthFlow for RadiusOAuth {
         code: &'a str,
     ) -> BoxFuture<'a, Result<OAuthCredential, OAuthError>> {
         Box::pin(async move {
+            let gateway = gateway();
             let body = crate::oauth::post_form(
                 client,
-                &format!("{}/v1/oauth/token", gateway()),
+                &format!("{}/v1/oauth/token", gateway),
                 &params(&[
                     ("grant_type", "authorization_code"),
                     ("code", code),
@@ -125,7 +179,7 @@ impl OAuthFlow for RadiusOAuth {
             )
             .await?;
             let credential = crate::oauth::token_credential(&body, self.refresh_skew(), None)?;
-            Ok(with_scope(&body, credential))
+            with_gateway(with_scope(&body, credential), &gateway)
         })
     }
 
@@ -178,9 +232,10 @@ impl OAuthFlow for RadiusOAuth {
         auth: &'a DeviceAuthorization,
     ) -> BoxFuture<'a, Result<OAuthCredential, OAuthError>> {
         Box::pin(async move {
+            let gateway = gateway();
             let body = poll_device_code(
                 client,
-                &format!("{}/v1/oauth/token", gateway()),
+                &format!("{}/v1/oauth/token", gateway),
                 &params(&[
                     ("client_id", CLIENT_ID),
                     ("device_code", &auth.device_code),
@@ -192,7 +247,7 @@ impl OAuthFlow for RadiusOAuth {
             )
             .await?;
             let credential = crate::oauth::token_credential(&body, self.refresh_skew(), None)?;
-            Ok(with_scope(&body, credential))
+            with_gateway(with_scope(&body, credential), &gateway)
         })
     }
 
@@ -202,9 +257,14 @@ impl OAuthFlow for RadiusOAuth {
         credential: &'a OAuthCredential,
     ) -> BoxFuture<'a, Result<OAuthCredential, OAuthError>> {
         Box::pin(async move {
+            let gateway = gateway();
+            // This check deliberately precedes construction/sending of the
+            // token request: a rotated refresh token is just as issuer-bound
+            // as the access token it produces.
+            assert_credential_gateway(credential, &gateway)?;
             let body = crate::oauth::post_form(
                 client,
-                &format!("{}/v1/oauth/token", gateway()),
+                &format!("{}/v1/oauth/token", gateway),
                 &params(&[
                     ("grant_type", "refresh_token"),
                     ("refresh_token", &credential.refresh),
@@ -219,11 +279,18 @@ impl OAuthFlow for RadiusOAuth {
                 Some(&credential.refresh),
             )?;
             fresh.extras.clone_from(&credential.extras);
-            Ok(with_scope(&body, fresh))
+            // Also backfills legacy credentials which had no `gateway` extra.
+            with_gateway(with_scope(&body, fresh), &gateway)
         })
     }
 
     fn to_auth(&self, credential: &OAuthCredential) -> ResolvedAuth {
+        if let Err(error) = assert_credential_gateway(credential, &gateway()) {
+            // `OAuthFlow::to_auth` predates fallible provider checks. Never
+            // return the access token on this path; the reserved header is
+            // consumed by the Radius provider before config discovery or I/O.
+            return ResolvedAuth::request_error(error.to_string());
+        }
         ResolvedAuth {
             api_key: Some(credential.access.clone()),
             ..Default::default()

@@ -88,6 +88,20 @@ binary and its externally observable behavior.
   while rebuilt compaction checkpoints record per-message source ids in
   implementation-specific `details.tackRetainedTailSourceIds`, so a
   post-compaction edit still affects the materialized retained tail.
+- Upstream v3 `usage` entries (`kind`/`provider`/`model`/`usage`/optional
+  `note`) record model consumption outside the model-visible transcript.
+  They are preserved explicitly and counted by session totals, exports, and
+  `tack stats`. The v4 write path stores the entry as `customType: "usage"`
+  and commits a usage-ledger row in the same transaction, with attribution in
+  `details`; v3→v4 migration includes the usage in its imported-usage total.
+  Built-in subagents also attach `childSession: {sessionId, entryId}` so
+  cross-session stats can suppress only the exact assistant message already
+  charged to the parent, while failed or otherwise unrecorded child turns and
+  internal/plugin calls remain billable. Migrated v4 message entries retain
+  their original id as optional `legacyId`, so this remains true after v3 ids
+  are regenerated.
+  No format-version change is required, and these entries never become LLM
+  context.
 - Assistant `toolCall` content blocks may carry the optional `argumentsError`
   string when final provider arguments were not a valid JSON object. The field
   records the parse cause and raw text; `arguments` is `{}` in that case. It is
@@ -251,7 +265,7 @@ in `docs/upstream-alignment.md` (§5).
   generated from it by `cargo run -p xtask -- codegen`, freshness-checked
   in CI).
 - **Version handshake**: the host sends `initialize` with a semver
-  `protocolVersion` ("3.2.0"); compatibility requires the same major
+  `protocolVersion` ("3.3.0"); compatibility requires the same major
   version and a minor not newer than the host's
   (`crates/tack-ext/src/v3/mod.rs`). v3.1 adds the optional
   `transformContextWithSystem` capability: ordinary `transformContext`
@@ -261,11 +275,14 @@ in `docs/upstream-alignment.md` (§5).
   and RPC persist the custom entry, and the latter two stream its
   `entry_appended` event with deterministic lifecycle ordering. Session
   lifecycle events may use `events/lifecycle` as a completion request;
-  v3.1 peers retain the notification fallback.
+  v3.1 peers retain the notification fallback. v3.3 adds
+  `session/appendUsage`, persisting model-attributed usage outside the LLM
+  context with the same `entry_appended` lifecycle guarantees.
 - The v1/v2 NDJSON protocol (`{"type":"request|response|event"}`) was
   **removed** in the v3 release: the host no longer speaks it, and the
   lifecycle surface was deliberately reduced (`session/*` is
-  `session/get` + `session/sendUserMessage` + `session/appendEntry`;
+  `session/get` + `session/sendUserMessage` + `session/appendEntry` +
+  `session/appendUsage`;
   plugin-registered shortcuts
   and `ui.set_status` were dropped; lifecycle event names are now
   camelCase).

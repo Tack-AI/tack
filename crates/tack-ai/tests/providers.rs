@@ -231,7 +231,10 @@ fn catalog_qwen_v1_6_lists_and_gateways() {
 
     for provider in ["qwen-token-plan", "qwen-token-plan-cn"] {
         let models = builtin_models(provider);
-        assert_eq!(models.len(), 20, "provider {provider}");
+        assert_eq!(models.len(), 21, "provider {provider}");
+        for id in ["deepseek-v4.1-flash-1214", "glm-5.4"] {
+            assert!(models.iter().any(|model| model.id == id), "{provider}/{id}");
+        }
         for id in individual {
             assert!(models.iter().any(|model| model.id == id), "{provider}/{id}");
         }
@@ -266,10 +269,11 @@ fn catalog_qwen_v1_6_lists_and_gateways() {
 #[test]
 fn catalog_copilot_completions_reasoning_metadata() {
     for id in [
-        "gemini-4-argon",
         "gemini-4-carbon",
-        "gemini-3.8-flash",
-        "kimi-k3",
+        "gemini-4-hydrogen",
+        "gemini-4-neon",
+        "gemini-helium",
+        "kimi-k3.1-pro",
     ] {
         let model = builtin_model("github-copilot", id).unwrap();
         assert_eq!(model.api, "openai-completions");
@@ -284,13 +288,13 @@ fn catalog_copilot_completions_reasoning_metadata() {
         );
         assert!(model.thinking_level_map.is_some(), "{id}");
     }
-    let argon = builtin_model("github-copilot", "gemini-4-argon").unwrap();
-    let levels = argon.thinking_level_map.as_ref().unwrap();
+    let carbon = builtin_model("github-copilot", "gemini-4-carbon").unwrap();
+    let levels = carbon.thinking_level_map.as_ref().unwrap();
     assert_eq!(levels.get("low"), Some(&Some("low".to_string())));
     assert_eq!(levels.get("high"), Some(&Some("high".to_string())));
-    let carbon = builtin_model("github-copilot", "gemini-4-carbon").unwrap();
+    let hydrogen = builtin_model("github-copilot", "gemini-4-hydrogen").unwrap();
     assert_eq!(
-        carbon
+        hydrogen
             .thinking_level_map
             .as_ref()
             .and_then(|map| map.get("medium")),
@@ -454,14 +458,16 @@ fn catalog_openai_completions_models_have_explicit_strict_mode() {
         }
     }
 
-    // Spot-check the whitelist: capable providers opt in …
-    let groq = builtin_model("groq", "openai/gpt-oss-20b").unwrap();
-    assert_eq!(
-        groq.compat
-            .as_ref()
-            .and_then(|c| c.get("supportsStrictMode")),
-        Some(&serde_json::json!(true))
-    );
+    // Spot-check Groq: its constrained decoding rejects omitted optional
+    // arguments, so every Groq model is explicitly non-strict.
+    for m in builtin_models("groq").iter() {
+        assert_eq!(
+            m.compat.as_ref().and_then(|c| c.get("supportsStrictMode")),
+            Some(&serde_json::json!(false)),
+            "groq/{} must be non-strict",
+            m.id
+        );
+    }
     // … Cerebras is excluded (mixed strict/unstrict tools 400, TS #9804).
     for m in builtin_models("cerebras").iter() {
         assert_eq!(
@@ -471,6 +477,19 @@ fn catalog_openai_completions_models_have_explicit_strict_mode() {
             m.id
         );
     }
+}
+
+/// pi-ai 1.12 additions and catalog-driven behavior that must survive the
+/// conversion (classifier/image-only providers are intentionally absent).
+#[test]
+fn catalog_1_12_spot_checks() {
+    assert!(builtin_model("anthropic", "claude-opus-5-6").is_some());
+    assert!(builtin_model("openai", "gpt-6.3-astra").is_some());
+    assert!(builtin_model("radius", "deepseek-v4.1-flash").is_some());
+    let latest = builtin_model("google", "gemini-flash-latest").unwrap();
+    let compat = latest.compat.as_ref().unwrap();
+    assert!(compat.get("thinkingConfig").is_some());
+    assert!(compat.get("requiresToolCallId").is_some());
 }
 
 /// Upstream #12329 + #12332: GitHub Copilot's Responses models must send an

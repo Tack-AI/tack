@@ -1,6 +1,7 @@
 //! /model selector dialog (extracted from `commands.rs`; pure move,
 //! no behavior change).
 
+use tack_tui::components::select_list::fuzzy_filter_with_penalty;
 use tack_tui::{InputEvent, Key, Line, Span};
 
 use crate::tui::theme::Theme;
@@ -11,11 +12,43 @@ pub struct ModelEntry {
     pub provider: String,
     pub id: String,
     pub name: String,
+    pub rank: Option<i32>,
+    pub label: Option<String>,
 }
 
 impl ModelEntry {
+    pub(crate) fn from_model(model: &tack_ai::Model) -> Self {
+        Self {
+            provider: model.provider.clone(),
+            id: model.id.clone(),
+            name: model.name.clone(),
+            rank: model.rank,
+            label: model.label.clone(),
+        }
+    }
+
     pub(crate) fn qualified(&self) -> String {
         format!("{}/{}", self.provider, self.id)
+    }
+
+    /// Keep provider-prefixed matches ahead of proxy IDs while still allowing
+    /// provider/id, name, and label searches.
+    pub(crate) fn search_text(&self) -> String {
+        let mut text = format!(
+            "{} {}/{} {} {} {}",
+            self.provider, self.provider, self.id, self.provider, self.id, self.name
+        );
+        if let Some(label) = &self.label {
+            text.push(' ');
+            text.push_str(label);
+        }
+        text
+    }
+
+    /// Half a word-boundary match per rank step: near-equal matches prefer
+    /// the lower rank without hiding a clearly better textual match.
+    pub(crate) fn search_penalty(&self) -> f64 {
+        f64::from(self.rank.unwrap_or(0)) * 5.0
     }
 }
 
@@ -67,7 +100,10 @@ impl ModelDialog {
                         std::cmp::Ordering::Greater
                     };
                 }
-                a.provider.cmp(&b.provider)
+                a.provider
+                    .cmp(&b.provider)
+                    .then_with(|| a.rank.unwrap_or(0).cmp(&b.rank.unwrap_or(0)))
+                    .then_with(|| a.id.cmp(&b.id))
             });
         };
         let mut all = all;
@@ -121,17 +157,20 @@ impl ModelDialog {
         if query.is_empty() {
             self.filtered = (0..active.len()).collect();
         } else {
-            let mut matched: Vec<usize> = active
-                .iter()
-                .enumerate()
-                .filter(|(_, e)| {
-                    let default_text = if self.is_default(e) { " default" } else { "" };
-                    let text =
-                        format!("{}/{} {}{default_text}", e.provider, e.id, e.name).to_lowercase();
-                    tack_tui::components::select_list::fuzzy_match(&query, &text)
-                })
-                .map(|(i, _)| i)
-                .collect();
+            let mut matched = fuzzy_filter_with_penalty(
+                (0..active.len()).collect(),
+                &query,
+                |index| {
+                    let entry = &active[*index];
+                    let default_text = if self.is_default(entry) {
+                        " default"
+                    } else {
+                        ""
+                    };
+                    format!("{}{default_text}", entry.search_text())
+                },
+                |index| active[*index].search_penalty(),
+            );
             // "default" keyword: the default model leads the results (TS).
             if "default".starts_with(&query) {
                 matched.sort_by_key(|&i| usize::from(!self.is_default(&active[i])));
@@ -211,6 +250,9 @@ impl ModelDialog {
                 text_style,
             ));
             line.push(Span::styled(entry.id.clone(), text_style));
+            if let Some(label) = &entry.label {
+                line.push(Span::styled(format!(" · {label}"), self.theme.muted));
+            }
             line.push(Span::styled(
                 format!(" [{}]", entry.provider),
                 self.theme.muted,

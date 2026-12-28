@@ -13,6 +13,8 @@ use tack_session::{
 
 fn assistant(text: &str) -> AgentMessage {
     let model = Model {
+        rank: None,
+        label: None,
         id: "mock".into(),
         name: "mock".into(),
         api: "mock".into(),

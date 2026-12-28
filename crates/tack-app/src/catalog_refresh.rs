@@ -654,6 +654,10 @@ fn convert_provider_data(
                     .and_then(|v| serde_json::from_value(v.clone()).ok())
                     .and_then(sanitize_catalog_headers),
                 compat: obj.get("compat").cloned().filter(|v| !v.is_null()),
+                rank: obj
+                    .get("rank")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok()),
+                label: get_str("label"),
             };
             // The api on a group key must be one tack can speak; a provider
             // file may group models under apis with no Rust adapter yet —
@@ -707,6 +711,38 @@ mod tests {
         assert!(m.supports_images());
         assert_eq!(m.context_window, 200000);
         assert_eq!(m.cost.input, 1.0);
+    }
+
+    #[test]
+    fn converts_and_roundtrips_label_and_rank() {
+        let raw = r#"{
+            "openai-completions": {
+                "chat:draft": { "id": "draft", "rank": 3, "label": "draft helper" }
+            }
+        }"#;
+        let models = convert_provider_data("deepseek", "https://api.deepseek.com", raw).unwrap();
+        assert_eq!(models[0].rank, Some(3));
+        assert_eq!(models[0].label.as_deref(), Some("draft helper"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = BTreeMap::from([("deepseek".to_string(), models)]);
+        persist(
+            dir.path(),
+            &catalog,
+            &RefreshSummary {
+                version: "0.0.0-test".into(),
+                providers: 1,
+                models: 1,
+            },
+        )
+        .unwrap();
+        let cached = std::fs::read_to_string(catalog_cache_path(dir.path())).unwrap();
+        let decoded = tack_ai::providers::parse_catalog_json(&cached).unwrap();
+        assert_eq!(decoded["deepseek"][0].rank, Some(3));
+        assert_eq!(
+            decoded["deepseek"][0].label.as_deref(),
+            Some("draft helper")
+        );
     }
 
     #[test]
@@ -938,6 +974,8 @@ mod tests {
                             sampling_params: None,
                             headers: None,
                             compat: None,
+                            rank: None,
+                            label: None,
                         })
                         .collect(),
                 )
@@ -1078,6 +1116,8 @@ mod tests {
                 sampling_params: None,
                 headers: None,
                 compat: None,
+                rank: None,
+                label: None,
             }],
         )]);
         persist(

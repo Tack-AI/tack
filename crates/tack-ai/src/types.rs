@@ -622,6 +622,13 @@ pub struct Model {
     /// round-trip; adapters deserialize the subset they understand.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compat: Option<Value>,
+    /// Place among similar matches in model lists and fuzzy lookups. Lower
+    /// sorts first; an unset rank is treated as zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rank: Option<i32>,
+    /// Short note shown next to the model and included in model searches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 impl Model {

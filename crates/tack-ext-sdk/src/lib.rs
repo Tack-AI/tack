@@ -43,8 +43,8 @@ pub use provider::{ProviderEvents, ProviderStreamCx};
 
 pub use tack_ext::rpc3; // generated protocol types
 pub use tack_ext::rpc3::{
-    AfterToolCallParams, AfterToolCallPatch, AppendEntryParams, ApprovalDecision,
-    ApprovalDecisionAction, ApprovalReviewParams, AutocompleteProvideParams,
+    AfterToolCallParams, AfterToolCallPatch, AppendEntryParams, AppendUsageParams,
+    ApprovalDecision, ApprovalDecisionAction, ApprovalReviewParams, AutocompleteProvideParams,
     AutocompleteProvideResult, AutocompleteProviderSpec, AutocompleteSuggestion,
     BeforeToolCallParams, CommandInvokeParams, CommandSpec, ConfigDeclaration, ContentBlock,
     ContentBlockKind, ExecRunResult, HookCapabilities, HostCapabilities, InitializeParams,
@@ -52,8 +52,9 @@ pub use tack_ext::rpc3::{
     PluginInfo, ProviderCapability, ProviderEventKind, ProviderEventParams,
     ProviderStreamCancelParams, ProviderStreamEventParams, ProviderStreamParams, RunMode,
     SessionInfo, Snapshot, ToolCall, ToolExecuteParams, ToolOutput, ToolSpec,
-    TransformContextParams, TransformContextResult, UiInputParams, UiSelectParams, Verdict,
-    VerdictAction, WidgetActionParams, WidgetKind, WidgetSpec, WidgetUpdateParams,
+    TransformContextParams, TransformContextResult, UiInputParams, UiSelectParams, Usage,
+    UsageCost, Verdict, VerdictAction, WidgetActionParams, WidgetKind, WidgetSpec,
+    WidgetUpdateParams,
 };
 pub use tack_ext::v3::PeerError;
 

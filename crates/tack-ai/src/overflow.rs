@@ -30,6 +30,8 @@ static OVERFLOW_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         // lookaround, so the boundaries consume a character — fine, because
         // only `is_match` is used.
         r"(?:^|[^a-z0-9_])request_too_large(?:[^a-z0-9_]|$)",
+        // OpenCode Go request byte-size limit, reported as HTTP 400.
+        r"decoded body exceeds \d+ bytes",
         // Amazon Bedrock.
         r"input is too long for requested model",
         // OpenAI (Completions & Responses API).
@@ -99,7 +101,7 @@ static CEREBRAS_BODYLESS_OVERFLOW_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
 static NON_OVERFLOW_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     [
         // AWS Bedrock non-overflow errors (human-readable prefixes).
-        r"^(?:Throttling error|Service unavailable):",
+        r"^(?:Bedrock )?(?:Throttling error|Service unavailable):",
         r"rate limit",
         r"too many requests",
     ]
@@ -173,6 +175,8 @@ mod tests {
 
     fn model(provider: &str) -> Model {
         Model {
+            rank: None,
+            label: None,
             id: "m".into(),
             name: "m".into(),
             api: "openai-completions".into(),
@@ -264,6 +268,21 @@ mod tests {
                 "expected overflow for {provider}: {error}"
             );
         }
+    }
+
+    #[test]
+    fn opencode_go_decoded_body_limit_is_overflow_even_as_http_400() {
+        let error = r#"400: {"param":null,"type":"invalid_request_error","code":"invalid_request_error","message":"Upstream request failed: [invalid_request_error] decoded body exceeds 50331648 bytes (request_id: gw-ede9672ddf8c-33635dd)"}"#;
+        assert!(is_context_overflow(
+            &error_msg("opencode-go", error),
+            Some(1_000_000)
+        ));
+        // The byte count is required; arbitrary "decoded body" failures are
+        // not context overflow.
+        assert!(!is_context_overflow(
+            &error_msg("opencode-go", "400: decoded body exceeds limit"),
+            None
+        ));
     }
 
     #[test]
@@ -383,6 +402,13 @@ mod tests {
             &error_msg(
                 "amazon-bedrock",
                 "Throttling error: Too many tokens, please wait before trying again."
+            ),
+            None
+        ));
+        assert!(!is_context_overflow(
+            &error_msg(
+                "amazon-bedrock",
+                "Bedrock Throttling error: Too many tokens, please wait before trying again."
             ),
             None
         ));

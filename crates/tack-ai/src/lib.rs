@@ -21,6 +21,7 @@ pub mod provider;
 pub mod provider_bridge;
 pub mod providers;
 pub mod retry;
+pub mod session_resources;
 pub mod simple_options;
 pub mod stream;
 pub mod streaming_json;
@@ -37,6 +38,7 @@ pub use provider_bridge::{
     BridgedProvider, EXT_PROVIDER_BRIDGE_API, ProviderStreamBridge, provider_bridge,
     register_provider_bridge, unregister_provider_bridge,
 };
+pub use session_resources::cleanup_session_resources;
 pub use stream::{
     AssistantMessageEvent, AssistantMessageEventSender, AssistantMessageEventStream, EventSender,
     EventStream, event_stream,

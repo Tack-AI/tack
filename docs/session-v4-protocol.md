@@ -109,6 +109,7 @@ An unknown `type` is file corruption. There are 4 entry types:
 |---|---|---|
 | `message` | AgentMessage | message payload (see §4.1.5) |
 | `terminate` | `true` | optional; lane-termination marker, present only when `true` |
+| `legacyId` | string | optional; original v3 id when this entry was migrated, used for cross-usage accounting. Absent for native v4 entries |
 
 #### 4.1.2 `compaction`
 

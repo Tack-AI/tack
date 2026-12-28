@@ -490,7 +490,7 @@ pub const DEFAULT_MODEL_PER_PROVIDER: &[(&str, &str)] = &[
     ("cloudflare-workers-ai", "@cf/zai-org/glm-5.3"),
     ("deepseek", "deepseek-v4-pro"),
     ("fireworks", "accounts/fireworks/models/kimi-k3"),
-    ("github-copilot", "gpt-6.2-sol"),
+    ("github-copilot", "gpt-6.1-sol"),
     ("google", "gemini-4-argon"),
     ("google-vertex", "gemini-4-argon"),
     ("groq", "openai/gpt-oss-120b"),
@@ -505,14 +505,14 @@ pub const DEFAULT_MODEL_PER_PROVIDER: &[(&str, &str)] = &[
     ("nvidia", "nvidia/nemotron-3.5-super-vl-120b-a12b"),
     ("openai", "gpt-6.2-sol"),
     ("openai-codex", "gpt-6.2-sol"),
-    ("opencode", "kimi-k2.7-code"),
+    ("opencode", "kimi-k3.1-pro"),
     ("opencode-go", "kimi-k3.1-pro"),
     ("openrouter", "moonshotai/kimi-k2.7-code"),
     ("qwen-token-plan", "qwen3.8-max"),
     ("qwen-token-plan-cn", "qwen3.8-max"),
     ("qwen-token-plan-individual", "qwen3.8-max"),
     ("qwen-token-plan-individual-cn", "qwen3.8-max"),
-    ("radius", "balanced"),
+    ("radius", "deepseek-v4.1-flash"),
     ("together", "moonshotai/Kimi-K3"),
     ("vercel-ai-gateway", "zai/glm-5.3"),
     ("xai", "grok-4.7"),
@@ -557,6 +557,8 @@ pub fn default_model_for(provider_id: &str) -> Option<Model> {
         sampling_params: None,
         headers: None,
         compat: None,
+        rank: None,
+        label: None,
     })
 }
 
@@ -608,6 +610,10 @@ pub struct CustomModel {
     pub compat: Option<serde_json::Value>,
     #[serde(default)]
     pub sampling_params: Option<BTreeMap<String, serde_json::Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rank: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 /// A custom provider from models.json, with its API key expression resolved.
@@ -634,6 +640,8 @@ pub struct CustomModelSparse {
     pub headers: Option<BTreeMap<String, String>>,
     pub compat: Option<serde_json::Value>,
     pub sampling_params: Option<BTreeMap<String, serde_json::Value>>,
+    pub rank: Option<i32>,
+    pub label: Option<String>,
 }
 
 impl CustomModelSparse {
@@ -668,6 +676,12 @@ impl CustomModelSparse {
         }
         if let Some(v) = &self.sampling_params {
             model.sampling_params = Some(v.clone());
+        }
+        if let Some(v) = self.rank {
+            model.rank = Some(v);
+        }
+        if let Some(v) = &self.label {
+            model.label = Some(v.clone());
         }
     }
 }
@@ -828,6 +842,8 @@ fn build_custom_provider(
             headers: m.headers.clone(),
             compat: m.compat.clone(),
             sampling_params: m.sampling_params.clone(),
+            rank: m.rank,
+            label: m.label.clone(),
         });
         models.push(Model {
             id: m.id.clone(),
@@ -846,6 +862,8 @@ fn build_custom_provider(
             sampling_params: m.sampling_params,
             headers: m.headers.or_else(|| headers.clone()),
             compat: m.compat.or_else(|| compat.clone()),
+            rank: m.rank,
+            label: m.label,
         });
     }
     CustomProviderModels {
@@ -1013,6 +1031,8 @@ mod tests {
                 headers: None,
                 compat: None,
                 sampling_params: None,
+                rank: None,
+                label: None,
             }],
         }
     }
@@ -1111,5 +1131,46 @@ mod tests {
         .unwrap();
         let loaded = load_custom_providers(dir.path());
         assert_eq!(loaded[0].models[0].api, "tack-messages");
+    }
+
+    #[test]
+    fn models_json_label_and_rank_roundtrip_and_stay_sparse() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("models.json"),
+            serde_json::json!({
+                "providers": {
+                    "acme": {
+                        "baseUrl": "https://acme.example.com/v1",
+                        "api": "openai-completions",
+                        "models": [
+                            {"id": "primary"},
+                            {"id": "draft", "rank": 3, "label": "draft helper"}
+                        ]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let loaded = load_custom_providers(dir.path());
+        let primary = &loaded[0].models[0];
+        assert_eq!(primary.rank, None);
+        assert_eq!(primary.label, None);
+        let primary_json = serde_json::to_value(primary).unwrap();
+        assert!(primary_json.get("rank").is_none());
+        assert!(primary_json.get("label").is_none());
+
+        let draft = &loaded[0].models[1];
+        assert_eq!(draft.rank, Some(3));
+        assert_eq!(draft.label.as_deref(), Some("draft helper"));
+        assert_eq!(loaded[0].sparse[1].rank, Some(3));
+        assert_eq!(loaded[0].sparse[1].label.as_deref(), Some("draft helper"));
+        let encoded = serde_json::to_value(draft).unwrap();
+        assert_eq!(encoded["rank"], 3);
+        assert_eq!(encoded["label"], "draft helper");
+        let decoded: Model = serde_json::from_value(encoded).unwrap();
+        assert_eq!(&decoded, draft);
     }
 }

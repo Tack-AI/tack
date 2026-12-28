@@ -12,9 +12,9 @@ upstream sync.
 | --- | --- |
 | Upstream repo | `/data/github/pi` (origin: earendil-works/pi) |
 | Aligned-to commit | `10d1ad621f9dc4b6c441221f14057a770d1d0fa2` (2026-09-21, `feat: add transactional replicated state`) |
-| Reviewed-through commit | `57310f8ce8c74b65ce93af5e6825fcb4ad60c52a` (2026-11-29, `feat(mcp): hooks for MCP extensions on the stateless revision`) |
+| Reviewed-through commit | `295ba95efc37` (2026-12-26, `fix(pi-roam): the rc-scratch recipe's icon is one of Pi Roam's set`) |
 | Alignment date | 2026-09-21 |
-| Tack version | v1.0.22+ (unreleased) |
+| Tack version | v1.0.25+ (unreleased) |
 | Scope decision | Code Mode is **not** developed (2026-11-28); see the 2026-11-28 triage |
 
 ## Sync process
@@ -38,8 +38,39 @@ upstream sync.
 4. The model catalog (`crates/tack-ai/catalog.json`) is converted from the
    published `@earendil-works/pi-ai` npm package
    (`npm pack @earendil-works/pi-ai@latest`; data in
-   `dist/providers/data/*.json`). Note that routing rules merged after a
+   `dist/providers/data/*.json`). Run
+   `python3 scripts/refresh-catalog.py /path/to/package/dist/providers/data`
+   to rebuild it deterministically. The converter keeps only chat models on
+   implemented APIs, reports every skipped classifier/image/unsupported
+   protocol entry, and makes `supportsStrictMode` explicit on every
+   OpenAI-completions model. Note that routing rules merged after a
    release must be overlaid manually (see the Copilot entry from 2026-09-08).
+
+## 2026-12-28 upstream landing (v1.8.0–v1.12.0)
+
+Targeted review through `295ba95efc37` and the published pi-ai 1.12 data.
+This is a mainline feature/correctness landing, not a full review of every
+Pi Roam, chord, durable, or experimental commit. Code Mode remains out of
+scope.
+
+| Upstream commits / data | Tack landing |
+| --- | --- |
+| `a9ee7a3580`, `5531da4d6b`, `4bd98dd630`, `b9aae35961` | OpenAI reasoning signatures/indexes, URL-safe Gemini signatures, OpenRouter native stop reasons, and Codex continuation with changing output limits. |
+| `db5ee1b18e`, `e67240c1fb`, `84975815b4`, `e2e8a4fb23`, `4240517b50` | Exact retry/overflow additions and non-strict Groq tools. |
+| `a777bd5ff2` | Radius credentials record their issuing gateway and refuse cross-gateway token use before network I/O. |
+| `0f4cef67ba`, `ab4f5645a9` | Bounded Claude strict-prefer fallback plus catalog-driven Gemini thinking/tool-call-ID behavior. |
+| pi-ai 1.12 | Deterministic conversion to 1,762 chat models across 42 providers; 122 classifier, 92 image, and five Google Interactions entries are explicitly excluded. Defaults follow the current coding-agent table. |
+| `c97567e53d`, `9a71cb5697`, `ab248388f6` | Actionable missing-tool errors for deferred pools and a per-request, late `<model>` prompt section. |
+| `49e0b00656` | tack-RPC 3.3 `session/appendUsage`, v3 usage entries and v4 ledger mapping, plus built-in subagent usage in totals/stats/export. |
+| `119d5c9e15`, `9171697c0d` | OSC 8 local file links with `markdown.showLinkUrls`; embedded `mcp.json` schema and `tack mcp schema`. |
+| `266d816b65`, `6e65e748cd`, `93b64ba7fd`, `1de78bdf0c` | llama.cpp template effort levels and generic model `label`/`rank`; llama preset/draft classification is not added. |
+| `daedfce412`, `771646c50f` | Cost-paced content frames and incremental Editor layout. Unchanged rows/components and undo caps were already covered locally; resize/cursor wrap-count regressions found during review were fixed with dedicated tests. |
+| `74be1a0143`, `b6ec420980`, `0eff2eb149`, `d1c51309ef` | Exact-first file lookup with full Unicode NFD, `file://` decoding, and image-source naming. The upstream plain-path `@` completion change is deliberately not copied because tack uses `@path` for attachments. |
+
+Pi Roam, kept terminals, remote HTTP, Google AI Ultra, classifier/image
+registries, and Code Mode are independent product projects, not part of this
+landing. The aligned-to baseline remains unchanged; this updates only the
+reviewed-through marker.
 
 ## 2026-11-28 upstream delta triage (9c4652688 → 356d346e4)
 

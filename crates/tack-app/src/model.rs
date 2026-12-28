@@ -246,6 +246,8 @@ pub fn resolve_model(
 fn bare_model(provider_id: &str, model_id: &str) -> Model {
     let def = builtin_provider(provider_id);
     Model {
+        rank: None,
+        label: None,
         id: model_id.to_string(),
         name: model_id.to_string(),
         api: def
@@ -576,7 +578,7 @@ mod tests {
         assert!(err.contains("locked to anthropic"), "{err}");
         assert!(enforce_locked_values(Some("anthropic"), None, &anthropic).is_ok());
         // Model lock.
-        let sonnet = resolve_model("anthropic", Some("claude-sonnet-4-5"), dir.path()).unwrap();
+        let sonnet = resolve_model("anthropic", Some("claude-sonnet-5-6"), dir.path()).unwrap();
         let err = enforce_locked_values(None, Some("claude-haiku-4-5"), &sonnet).unwrap_err();
         assert!(err.contains("locked to claude-haiku-4-5"), "{err}");
         assert!(enforce_locked_values(None, Some("claude-haiku-4-5"), &anthropic).is_ok());
@@ -598,7 +600,7 @@ mod tests {
         let current = resolve_model("anthropic", Some("claude-haiku-4-5"), dir.path()).unwrap();
         let entries = vec![
             "openai/gpt-4.1".to_string(),
-            "anthropic/claude-sonnet-4-5".to_string(),
+            "anthropic/claude-sonnet-5-6".to_string(),
         ];
         let out = resolve_fallback_models(&entries, &current, dir.path());
         #[allow(unsafe_code)]
@@ -607,7 +609,7 @@ mod tests {
         }
         assert_eq!(out.len(), 1, "{out:?}");
         assert_eq!(out[0].provider, "anthropic");
-        assert_eq!(out[0].id, "claude-sonnet-4-5");
+        assert_eq!(out[0].id, "claude-sonnet-5-6");
     }
 
     /// Without managed settings, fallback resolution is unchanged.

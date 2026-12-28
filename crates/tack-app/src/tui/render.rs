@@ -12,9 +12,9 @@ use super::*;
 pub(crate) struct LineCacheEntry {
     /// (width, lines, fits) — None before the first render or after
     /// eviction; a miss re-renders on demand.
-    render: Option<(u16, Vec<Line>, bool)>,
-    /// (width, height) — survives eviction.
-    height: Option<(u16, usize)>,
+    render: Option<(u16, u64, Vec<Line>, bool)>,
+    /// (width, markdown options key, height) — survives eviction.
+    height: Option<(u16, u64, usize)>,
 }
 
 impl LineCacheEntry {
@@ -99,7 +99,7 @@ pub(crate) fn evict_line_cache(
     }
     let mut total: usize = cache
         .iter()
-        .filter_map(|e| e.render.as_ref().map(|(_, lines, _)| lines.len()))
+        .filter_map(|e| e.render.as_ref().map(|(_, _, lines, _)| lines.len()))
         .sum();
     if total > budget_lines {
         // Farthest from the window first (distance 0 = inside keep; those
@@ -122,7 +122,7 @@ pub(crate) fn evict_line_cache(
             if total <= budget_lines {
                 break;
             }
-            if let Some((_, lines, _)) = cache[i].render.take() {
+            if let Some((_, _, lines, _)) = cache[i].render.take() {
                 total -= lines.len();
                 evicted += 1;
             }
@@ -179,7 +179,7 @@ impl TuiApp {
     /// Compose the frame: transcript + streaming + status + dialog + editor +
     /// footer. In fullscreen mode the transcript goes through the scroll
     /// viewport and the frame fills exactly the screen.
-    pub(crate) fn media(&self) -> chat::Media {
+    pub(crate) fn media(&self) -> chat::Media<'_> {
         chat::Media {
             image_protocol: self.image_protocol,
             mermaid: self.mermaid_enabled,
@@ -187,7 +187,20 @@ impl TuiApp {
             expand_thinking: self.thinking_expanded,
             main_screen: !self.fullscreen,
             image_width_cells: self.settings.image_width_cells,
+            markdown: self.markdown_options(),
         }
+    }
+
+    fn markdown_options(&self) -> tack_tui::components::markdown::MarkdownOptions<'_> {
+        tack_tui::components::markdown::MarkdownOptions {
+            cwd: Some(self.state.session.cwd()),
+            hyperlinks: tack_tui::terminal::Capabilities::detect().hyperlinks,
+            show_link_urls: self.settings.show_link_urls,
+        }
+    }
+
+    fn markdown_cache_key(&self) -> u64 {
+        self.markdown_options().cache_key()
     }
 
     /// All lines fit within `width` (no defensive truncation needed).
@@ -204,6 +217,15 @@ impl TuiApp {
         }
         // Stale rev reuses the cached render (throttled re-parses) — see
         // the regular-mode parts assembly for the full rationale.
+        // A cwd/capability/settings change must not reuse the previous
+        // stream's OSC 8 output or target visibility.
+        if self
+            .stream_md_cache
+            .options_key()
+            .is_some_and(|key| key != self.markdown_cache_key())
+        {
+            return &[];
+        }
         match &self.stream_render {
             Some((_, w, lines, _)) if *w == width => lines,
             _ => &[],
@@ -213,7 +235,9 @@ impl TuiApp {
     /// Ensure `line_cache[i]` holds a current render for a chat entry
     /// (renders on miss/eviction; keeps the surviving height in sync).
     fn ensure_chat_render(&mut self, i: usize, width: u16) {
-        if matches!(&self.line_cache[i].render, Some((w, _, _)) if *w == width) {
+        let markdown_key = self.markdown_cache_key();
+        if matches!(&self.line_cache[i].render, Some((w, key, _, _)) if *w == width && *key == markdown_key)
+        {
             return;
         }
         let chat::TranscriptItem::Chat(entry) = &self.items[i] else {
@@ -224,8 +248,8 @@ impl TuiApp {
         let fits = Self::lines_fit(&rendered, width);
         let height = rendered.len();
         self.line_cache[i] = LineCacheEntry {
-            render: Some((width, rendered, fits)),
-            height: Some((width, height)),
+            render: Some((width, markdown_key, rendered, fits)),
+            height: Some((width, markdown_key, height)),
         };
     }
 
@@ -386,15 +410,36 @@ impl TuiApp {
                 &self.stream_render,
                 Some((rev, w, _, _)) if *rev == self.stream_rev && *w == width
             );
-            if stale {
+            let options_changed = self
+                .stream_md_cache
+                .options_key()
+                .is_some_and(|key| key != self.markdown_cache_key());
+            if stale || options_changed {
                 let (bytes, blocks) = streaming_fingerprint(streaming);
                 // A width change must re-wrap immediately; content deltas
                 // are throttled (stream_render_due) — the cached render is
                 // reused for a frame or two between re-parses.
                 let width_changed =
                     !matches!(&self.stream_render, Some((_, w, _, _)) if *w == width);
-                if width_changed || stream_render_due(self.stream_render_mark, bytes, blocks) {
-                    let media = self.media();
+                if width_changed
+                    || options_changed
+                    || stream_render_due(self.stream_render_mark, bytes, blocks)
+                {
+                    // Field-level borrows keep the session cwd alive while
+                    // the independent streaming cache is mutably borrowed.
+                    let media = chat::Media {
+                        image_protocol: self.image_protocol,
+                        mermaid: self.mermaid_enabled,
+                        hide_thinking: self.settings.hide_thinking_block,
+                        expand_thinking: self.thinking_expanded,
+                        main_screen: !self.fullscreen,
+                        image_width_cells: self.settings.image_width_cells,
+                        markdown: tack_tui::components::markdown::MarkdownOptions {
+                            cwd: Some(self.state.session.cwd()),
+                            hyperlinks: tack_tui::terminal::Capabilities::detect().hyperlinks,
+                            show_link_urls: self.settings.show_link_urls,
+                        },
+                    };
                     let rendered = chat::render_assistant_streaming(
                         streaming,
                         width,
@@ -560,7 +605,7 @@ impl TuiApp {
                 for (i, item) in self.items.iter().enumerate() {
                     match item {
                         chat::TranscriptItem::Chat(_) => {
-                            if let Some((_, lines, item_fits)) = &self.line_cache[i].render {
+                            if let Some((_, _, lines, item_fits)) = &self.line_cache[i].render {
                                 fits &= *item_fits;
                                 parts.push(lines);
                             }
@@ -683,7 +728,7 @@ impl TuiApp {
                 }
                 chat::TranscriptItem::Chat(_) => {
                     self.ensure_chat_render(i, width);
-                    if let Some((_, lines, item_fits)) = &self.line_cache[i].render {
+                    if let Some((_, _, lines, item_fits)) = &self.line_cache[i].render {
                         fits &= *item_fits;
                         window_lines.extend(lines.iter().cloned());
                     }
@@ -842,6 +887,7 @@ impl TuiApp {
         self.offsets.clear();
         self.item_heights.clear();
         self.prompt_rows.clear();
+        let markdown_key = self.markdown_cache_key();
         let mut pos = 0usize;
         for i in 0..self.items.len() {
             self.offsets.push(pos);
@@ -851,15 +897,15 @@ impl TuiApp {
                         self.prompt_rows.push(pos);
                     }
                     match self.line_cache[i].height {
-                        Some((w, h)) if w == width => h,
+                        Some((w, key, h)) if w == width && key == markdown_key => h,
                         _ => {
                             let media = self.media();
                             let rendered = entry.render(width, &self.theme, media);
                             let fits = Self::lines_fit(&rendered, width);
                             let height = rendered.len();
                             self.line_cache[i] = LineCacheEntry {
-                                render: Some((width, rendered, fits)),
-                                height: Some((width, height)),
+                                render: Some((width, markdown_key, rendered, fits)),
+                                height: Some((width, markdown_key, height)),
                             };
                             height
                         }
@@ -918,7 +964,7 @@ impl TuiApp {
             match &self.items[i] {
                 chat::TranscriptItem::Chat(_) => {
                     self.ensure_chat_render(i, width);
-                    if let Some((_, cached, item_fits)) = &self.line_cache[i].render {
+                    if let Some((_, _, cached, item_fits)) = &self.line_cache[i].render {
                         *fits &= *item_fits;
                         lines.extend(cached.iter().cloned());
                     }
@@ -967,8 +1013,8 @@ mod tests {
 
     fn cache_entry(lines: usize, width: u16) -> LineCacheEntry {
         LineCacheEntry {
-            render: Some((width, vec![Line::new(); lines], true)),
-            height: Some((width, lines)),
+            render: Some((width, 0, vec![Line::new(); lines], true)),
+            height: Some((width, 0, lines)),
         }
     }
 
@@ -991,7 +1037,7 @@ mod tests {
                 assert!(entry.render.is_none(), "item {i} evicted");
             }
             // Height survives eviction either way.
-            assert_eq!(entry.height, Some((80, 100)), "item {i} height");
+            assert_eq!(entry.height, Some((80, 0, 100)), "item {i} height");
         }
     }
 
@@ -1005,7 +1051,7 @@ mod tests {
         assert_eq!(evicted, 6);
         let remaining: usize = cache
             .iter()
-            .filter_map(|e| e.render.as_ref().map(|(_, l, _)| l.len()))
+            .filter_map(|e| e.render.as_ref().map(|(_, _, lines, _)| lines.len()))
             .sum();
         assert!(remaining <= 400, "remaining {remaining}");
         // The middle (closest to the window) survives; edges evicted.

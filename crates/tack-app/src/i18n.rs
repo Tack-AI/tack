@@ -395,6 +395,10 @@ const EN: &[(&str, &str)] = &[
         "Prompt-cache miss notices (on/off)",
     ),
     (
+        "settings.desc.showLinkUrls",
+        "Show Markdown link URLs (on/off)",
+    ),
+    (
         "settings.desc.cacheRetention",
         "Prompt-cache retention (short/long/off)",
     ),
@@ -1358,6 +1362,10 @@ const ZH: &[(&str, &str)] = &[
     (
         "settings.desc.showCacheMissNotices",
         "提示缓存未命中提醒（on/off）",
+    ),
+    (
+        "settings.desc.showLinkUrls",
+        "显示 Markdown 链接地址（on/off）",
     ),
     (
         "settings.desc.cacheRetention",

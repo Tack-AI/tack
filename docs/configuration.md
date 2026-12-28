@@ -300,6 +300,7 @@ attempt *with a warning* instead of presenting it as an answer. Configure `brave
 | `imageProtocol` | string | auto-detect | Image protocol: `kitty` \| `iterm2` \| `half-block` |
 | `editorPaddingX` | number (0-3) | `0` | Editor left/right padding |
 | `markdown.codeBlockIndent` | string | — | Extra code block indent |
+| `markdown.showLinkUrls` | bool | `false` | Print link targets after link text, including when OSC 8 makes them clickable. Relative/absolute file links open as `file://` only when the target exists; unsupported targets stay plain text |
 | `autocompleteMaxVisible` | number (3-20) | — | Visible entries in the completion list |
 | `fullscreenExitOutput` | string | — | Print the session transcript on fullscreen exit with `"transcript"` |
 | `externalEditorCommand` | string | `$EDITOR` | External editor command |
@@ -361,6 +362,12 @@ Effective only in managed-settings.json:
 
 ### MCP (mcp.json)
 
+For editor validation and completion, set `"$schema":
+"https://raw.githubusercontent.com/Tack-AI/tack/main/schemas/mcp.schema.json"`
+at the top level. `tack mcp schema` prints the same embedded schema for local
+editor setups and automation. The schema describes tack's own fields; runtime
+validation remains the trust boundary.
+
 Each server entry, besides `command`/`args`/`env` (stdio) or
 `url`/`headers` (HTTP):
 
@@ -390,7 +397,8 @@ ignored entirely.
 `${VAR}` from the process environment — the syntax other MCP clients
 share; an unset variable expands to empty with a warning.
 
-Servers are managed from the shell without a session: `tack mcp list`
+Servers are managed from the shell without a session: `tack mcp schema`
+(prints the JSON Schema), `tack mcp list`
 (connects every enabled server, prints state/tools/errors, exits 1 when
 an entry is invalid or an enabled server is not connected), `tack mcp
 add <name> [--local] [--env K=V]... [--header K=V]... [--url URL
@@ -415,6 +423,9 @@ servers configured with direct tools. Deferred servers are awaited by
 join the live deferred pool, and reconnecting rebuilds the same proxies.
 The prompt section names deferred servers even while they are still
 connecting. This behavior is shared by TUI, print, RPC, and ACP modes.
+If the model directly calls a known deferred tool before activating it, the
+tool result explicitly tells it to call `tool_search` first; genuinely unknown
+tools still return `Tool <name> not found`.
 
 settings.json also has `mcpDeferThreshold` (number, default 0=off): when the
 total tool count exceeds the threshold, MCP tools are lazily loaded and the
@@ -486,7 +497,7 @@ Subcommands:
 |---|---|
 | `tack acp` | ACP server (Zed and other editors) |
 | `tack rpc` | JSONL RPC (stdin commands / stdout events) |
-| `tack mcp list` / `tack mcp add` / `tack mcp remove` / `tack mcp login` / `tack mcp logout` | Session-free MCP server management (see MCP (mcp.json) above) |
+| `tack mcp schema` / `tack mcp list` / `tack mcp add` / `tack mcp remove` / `tack mcp login` / `tack mcp logout` | MCP JSON Schema and session-free MCP server management (see MCP (mcp.json) above) |
 | `tack mcp-serve` | MCP server (exposes the agent to other MCP clients) |
 | `tack serve` | Remote session host (CBOR; `--listen`, `--auth-token`/`--auth-token-file`, `--tls`/`--tls-cert`/`--tls-key`, `--allow-no-auth`). `--tls` applies to both `tcp:` and `ws:` listeners (the latter becoming wss). `--allow-no-auth` allows starting a non-loopback listener without a token (dangerous: anyone who can reach the port can execute commands on your machine; not needed for loopback/unix listeners) |
 | `tack client` | Connect to serve (`--addr`, `--auth-token`, `--tls`/`--tls-ca`/`--tls-insecure`; `--addr ws:`/`wss:` uses WebSocket, `wss:` implies `--tls`) |

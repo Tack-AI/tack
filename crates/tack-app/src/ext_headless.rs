@@ -18,9 +18,9 @@
 //!   mode-independent (it writes the process-global runtime registry that
 //!   every mode's model resolution reads); `bridge: true` additionally
 //!   wires the plugin connection as the serving endpoint;
-//! - `session/appendEntry`: available in print/RPC after those modes install
-//!   their live session owner; other `session/*` and `snapshot/get` remain
-//!   unavailable without a session owner;
+//! - `session/appendEntry` and `session/appendUsage`: available after the
+//!   active mode installs its live session owner; other `session/*` and
+//!   `snapshot/get` remain unavailable without a session owner;
 //! - `exec/run`: honored when the context is trusted, run inline with the
 //!   same shell + timeout semantics as the TUI path (`run_ext_exec` is
 //!   shared).
@@ -48,6 +48,99 @@ fn service_error(code: i64, message: impl Into<String>) -> ErrorObject {
 #[async_trait::async_trait]
 pub(crate) trait HeadlessSessionEntryAppender: Send + Sync {
     async fn append_entry(&self, custom_type: String, data: Option<Value>) -> Result<(), String>;
+
+    async fn append_usage(&self, record: SessionUsageRecord) -> Result<(), String>;
+}
+
+/// A validated `session/appendUsage` request in the session crate's native
+/// types. Protocol integers are unsigned and every required Usage/Cost field
+/// is checked by generated-type deserialization before this conversion.
+#[derive(Clone, Debug)]
+pub(crate) struct SessionUsageRecord {
+    pub(crate) kind: String,
+    pub(crate) provider: String,
+    pub(crate) model: String,
+    pub(crate) usage: tack_ai::Usage,
+    pub(crate) note: Option<String>,
+    pub(crate) attribution: Option<tack_session::UsageAttribution>,
+}
+
+pub(crate) fn validate_session_usage(params: Value) -> Result<SessionUsageRecord, String> {
+    let params: tack_ext::rpc3::AppendUsageParams =
+        serde_json::from_value(params).map_err(|e| format!("bad usage params: {e}"))?;
+    for (name, value) in [
+        ("kind", &params.kind),
+        ("provider", &params.provider),
+        ("model", &params.model),
+    ] {
+        if value.trim().is_empty() {
+            return Err(format!("session/appendUsage needs a non-empty {{{name}}}"));
+        }
+    }
+    let usage = params.usage;
+    Ok(SessionUsageRecord {
+        kind: params.kind,
+        provider: params.provider,
+        model: params.model,
+        usage: tack_ai::Usage {
+            input: usage.input,
+            output: usage.output,
+            cache_read: usage.cache_read,
+            cache_write: usage.cache_write,
+            cache_write_1h: usage.cache_write1h,
+            reasoning: usage.reasoning,
+            total_tokens: usage.total_tokens,
+            cost: tack_ai::UsageCost {
+                input: usage.cost.input,
+                output: usage.cost.output,
+                cache_read: usage.cost.cache_read,
+                cache_write: usage.cost.cache_write,
+                total: usage.cost.total,
+            },
+        },
+        note: params.note,
+        attribution: None,
+    })
+}
+
+/// Plain session owner used by modes whose wire protocol has no generic
+/// `entry_appended` event (currently ACP). The session lock covers only the
+/// synchronous persistence append.
+pub(crate) struct SharedSessionEntryAppender {
+    session: Arc<tokio::sync::Mutex<tack_session::SessionManager>>,
+}
+
+impl SharedSessionEntryAppender {
+    pub(crate) fn new(session: Arc<tokio::sync::Mutex<tack_session::SessionManager>>) -> Self {
+        Self { session }
+    }
+}
+
+#[async_trait::async_trait]
+impl HeadlessSessionEntryAppender for SharedSessionEntryAppender {
+    async fn append_entry(&self, custom_type: String, data: Option<Value>) -> Result<(), String> {
+        self.session
+            .lock()
+            .await
+            .append_custom_entry(&custom_type, data)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    async fn append_usage(&self, record: SessionUsageRecord) -> Result<(), String> {
+        self.session
+            .lock()
+            .await
+            .append_usage(
+                &record.kind,
+                &record.provider,
+                &record.model,
+                record.usage,
+                record.note,
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
 }
 
 /// Late-bound session owner. Extensions are loaded before RPC constructs its
@@ -355,6 +448,25 @@ impl PeerHandler for HeadlessExtServices {
                     .map_err(|e| service_error(tack_ext::rpc3::ERR_INTERNAL, e))?;
                 Ok(Value::Null)
             }
+            "session/appendUsage" => {
+                let Some(appender) = self.session_control.appender() else {
+                    return Err(service_error(
+                        ERR_METHOD_NOT_FOUND,
+                        format!("{method} is not available in {} mode", self.mode),
+                    ));
+                };
+                let record = validate_session_usage(params)
+                    .map_err(|e| service_error(tack_ext::rpc3::ERR_INVALID_PARAMS, e))?;
+                // The appender may lock its session for the synchronous
+                // append, but must release that lock before emitting to its
+                // mode's clients. No session/manager lock crosses this
+                // plugin request boundary.
+                appender
+                    .append_usage(record)
+                    .await
+                    .map_err(|e| service_error(tack_ext::rpc3::ERR_INTERNAL, e))?;
+                Ok(Value::Null)
+            }
             other => Err(service_error(
                 ERR_METHOD_NOT_FOUND,
                 format!("{other} is not available in {} mode", self.mode),
@@ -439,6 +551,18 @@ mod tests {
     #[derive(Default)]
     struct RecordingAppender {
         calls: std::sync::Mutex<Vec<(String, Option<Value>)>>,
+        usage_calls: std::sync::Mutex<Vec<SessionUsageRecord>>,
+    }
+
+    fn usage_json() -> Value {
+        serde_json::json!({
+            "input": 10,
+            "output": 20,
+            "cacheRead": 30,
+            "cacheWrite": 40,
+            "totalTokens": 100,
+            "cost": {"input": 0.1, "output": 0.2, "cacheRead": 0.3, "cacheWrite": 0.4, "total": 1.0}
+        })
     }
 
     #[async_trait::async_trait]
@@ -449,6 +573,11 @@ mod tests {
             data: Option<Value>,
         ) -> Result<(), String> {
             self.calls.lock().unwrap().push((custom_type, data));
+            Ok(())
+        }
+
+        async fn append_usage(&self, record: SessionUsageRecord) -> Result<(), String> {
+            self.usage_calls.lock().unwrap().push(record);
             Ok(())
         }
     }
@@ -562,6 +691,14 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code, ERR_METHOD_NOT_FOUND);
+        let err = services
+            .handle_request(
+                "session/appendUsage",
+                serde_json::json!({"kind": "subagent", "provider": "p", "model": "m", "usage": usage_json()}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ERR_METHOD_NOT_FOUND);
     }
 
     #[tokio::test]
@@ -595,6 +732,90 @@ mod tests {
                 Some(serde_json::json!({"reason": "startup"}))
             )]
         );
+    }
+
+    #[tokio::test]
+    async fn append_usage_validates_and_uses_the_late_bound_session_owner() {
+        let services = HeadlessExtServices::new(
+            "print",
+            true,
+            crate::ext_provider_bridge::ProviderBridgeState::shared(),
+        );
+        let appender = Arc::new(RecordingAppender::default());
+        services.session_control().set_appender(appender.clone());
+
+        for params in [
+            serde_json::json!({"kind": "", "provider": "p", "model": "m", "usage": usage_json()}),
+            serde_json::json!({"kind": "subagent", "provider": " ", "model": "m", "usage": usage_json()}),
+            serde_json::json!({"kind": "subagent", "provider": "p", "model": "m", "usage": null}),
+            serde_json::json!({"kind": "subagent", "provider": "p", "model": "m", "usage": {"input": -1}}),
+        ] {
+            let err = services
+                .handle_request("session/appendUsage", params.clone())
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, tack_ext::rpc3::ERR_INVALID_PARAMS, "{params}");
+        }
+        assert!(appender.usage_calls.lock().unwrap().is_empty());
+
+        let result = services
+            .handle_request(
+                "session/appendUsage",
+                serde_json::json!({
+                    "kind": "subagent",
+                    "provider": "openai",
+                    "model": "child-model",
+                    "usage": usage_json(),
+                    "note": "reviewer"
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result, Value::Null);
+        let calls = appender.usage_calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].kind, "subagent");
+        assert_eq!(calls[0].provider, "openai");
+        assert_eq!(calls[0].model, "child-model");
+        assert_eq!(calls[0].usage.input, 10);
+        assert_eq!(calls[0].usage.output, 20);
+        assert_eq!(calls[0].usage.total_tokens, 100);
+        assert_eq!(calls[0].usage.cost.total, 1.0);
+        assert_eq!(calls[0].note.as_deref(), Some("reviewer"));
+    }
+
+    #[tokio::test]
+    async fn shared_session_appender_persists_usage_without_context_messages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = Arc::new(tokio::sync::Mutex::new(
+            tack_session::SessionManager::in_memory(tmp.path()),
+        ));
+        session
+            .lock()
+            .await
+            .append_message(tack_agent_core::AgentMessage::user("parent"))
+            .unwrap();
+        let context_len = session.lock().await.build_session_context().messages.len();
+        let appender = SharedSessionEntryAppender::new(session.clone());
+        appender
+            .append_usage(SessionUsageRecord {
+                kind: "subagent".into(),
+                provider: "child-provider".into(),
+                model: "child-model".into(),
+                usage: tack_ai::Usage {
+                    input: 10,
+                    output: 5,
+                    total_tokens: 15,
+                    ..Default::default()
+                },
+                note: None,
+                attribution: None,
+            })
+            .await
+            .unwrap();
+        let session = session.lock().await;
+        assert_eq!(session.session_totals().total_tokens, 15);
+        assert_eq!(session.build_session_context().messages.len(), context_len);
     }
 
     /// P7a: provider registration is mode-independent — headless modes

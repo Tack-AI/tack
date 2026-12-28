@@ -464,6 +464,74 @@ impl std::fmt::Debug for SessionHost {
 
 pub(crate) type SharedHost = Arc<Mutex<SessionHost>>;
 
+/// Host-global remote extensions have no session id in their v3 requests.
+/// Route session mutations to the most recently active live session, matching
+/// the existing host-global MCP sampling ownership rule. Persistence and the
+/// synchronous snapshot broadcast perform no plugin re-entry while locked.
+#[cfg(feature = "ext")]
+pub(crate) struct RemoteSessionEntryAppender {
+    host: SharedHost,
+}
+
+#[cfg(feature = "ext")]
+impl RemoteSessionEntryAppender {
+    pub(crate) fn new(host: SharedHost) -> Self {
+        Self { host }
+    }
+
+    async fn mutate(
+        &self,
+        mutate: impl FnOnce(&mut SessionManager) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut host = self.host.lock().await;
+        let session = host
+            .sessions
+            .values_mut()
+            .max_by_key(|session| session.last_active)
+            .ok_or_else(|| "no remote session is available".to_string())?;
+        session.last_active = tack_ai::now_millis();
+        mutate(&mut session.manager)?;
+        session.revision += 1;
+        let snapshot = live_snapshot(session);
+        host.revision += 1;
+        host.broadcast(ServerEvent::SessionSnapshot { snapshot });
+        Ok(())
+    }
+}
+
+#[cfg(feature = "ext")]
+#[async_trait::async_trait]
+impl crate::ext_headless::HeadlessSessionEntryAppender for RemoteSessionEntryAppender {
+    async fn append_entry(&self, custom_type: String, data: Option<Value>) -> Result<(), String> {
+        self.mutate(move |session| {
+            session
+                .append_custom_entry(&custom_type, data)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        })
+        .await
+    }
+
+    async fn append_usage(
+        &self,
+        record: crate::ext_headless::SessionUsageRecord,
+    ) -> Result<(), String> {
+        self.mutate(move |session| {
+            session
+                .append_usage(
+                    &record.kind,
+                    &record.provider,
+                    &record.model,
+                    record.usage,
+                    record.note,
+                )
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        })
+        .await
+    }
+}
+
 fn to_protocol_usage(u: &tack_ai::Usage) -> Usage {
     Usage {
         input: u.input,
@@ -817,6 +885,7 @@ impl SessionHost {
             &agent_dir,
             &settings,
             None,
+            Some(&model),
             &selected,
             &crate::cli_flags::CliFlags::default(),
         );
@@ -1054,6 +1123,7 @@ impl SessionHost {
             cache_retention: settings.cache_retention_mode(),
             tool_pool: Vec::new(),
             dynamic_tool_pool: None,
+            missing_tool_error: None,
             retry_cancel: None,
         };
         let context = AgentContext {
@@ -2352,6 +2422,49 @@ mod tests {
             panic!("expected create")
         };
         session.id
+    }
+
+    #[cfg(feature = "ext")]
+    #[tokio::test]
+    async fn remote_append_usage_targets_live_session_without_transcript_render() {
+        let host = test_host_no_sandbox(Vec::new());
+        let session_id = create_session(&host).await;
+        let appender = super::RemoteSessionEntryAppender::new(host.clone());
+        let mut usage = tack_ai::Usage::zero();
+        usage.input = 12;
+        usage.output = 8;
+        usage.total_tokens = 20;
+        usage.cost.total = 0.2;
+        crate::ext_headless::HeadlessSessionEntryAppender::append_usage(
+            &appender,
+            crate::ext_headless::SessionUsageRecord {
+                kind: "subagent".into(),
+                provider: "child-provider".into(),
+                model: "child-model".into(),
+                usage,
+                note: Some("remote child".into()),
+                attribution: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let host = host.lock().await;
+        let session = host.sessions.get(&session_id).unwrap();
+        assert_eq!(session.manager.session_totals().total_tokens, 20);
+        assert!(session.manager.entries().iter().any(|line| matches!(
+            line,
+            tack_session::SessionEntry::Usage {
+                kind,
+                provider,
+                model,
+                ..
+            } if kind == "subagent" && provider == "child-provider" && model == "child-model"
+        )));
+        assert!(
+            live_snapshot(session).transcript.is_empty(),
+            "usage accounting must not manufacture remote transcript items"
+        );
     }
 
     /// Collect events until the session is idle again; returns every

@@ -723,6 +723,8 @@ mod tests {
     fn context_segments_count_tool_call_arguments() {
         let big_args = serde_json::json!({ "path": "a.rs", "content": "x".repeat(4000) });
         let mut assistant = tack_ai::AssistantMessage::pending(&tack_ai::Model {
+            rank: None,
+            label: None,
             id: "m".into(),
             name: "m".into(),
             api: "test".into(),

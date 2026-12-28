@@ -132,6 +132,7 @@ async fn llama_cpp_loaded_model_props_detect_chat_template_thinking() {
             ("medium".into(), Some("medium".into())),
             ("high".into(), None),
             ("xhigh".into(), None),
+            ("max".into(), None),
         ]))
     );
     assert_eq!(

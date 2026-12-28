@@ -14,6 +14,8 @@ use tack_session::{
 
 fn assistant(text: &str, tool_call_ids: &[&str], stop_reason: StopReason) -> AgentMessage {
     let model = Model {
+        rank: None,
+        label: None,
         id: "mock".into(),
         name: "mock".into(),
         api: "mock".into(),

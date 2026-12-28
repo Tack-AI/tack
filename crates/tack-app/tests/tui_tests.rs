@@ -1328,6 +1328,8 @@ async fn ctrl_t_cycles_thinking_collapsed_expanded_hidden() {
     let mut app = test_app(cwd.path()).await;
     // A completed assistant message with a thinking block.
     let model = tack_ai::Model {
+        rank: None,
+        label: None,
         id: "mock".to_string(),
         name: "Mock".to_string(),
         api: "mock".to_string(),
@@ -1538,6 +1540,8 @@ async fn perf_frame_render_long_transcript() {
     app.test_resize(160, 50);
 
     let model = tack_ai::Model {
+        rank: None,
+        label: None,
         id: "mock".into(),
         name: "Mock".into(),
         api: "mock".into(),

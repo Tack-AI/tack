@@ -66,35 +66,51 @@ fn gemini_major_version(model_id: &str) -> Option<u32> {
     None
 }
 
+#[derive(Clone, Copy, Debug, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum GoogleThinkingConfig {
+    Level,
+    Budget,
+}
+
 /// Compatibility overrides for the Google APIs (`GoogleCompat` in TS).
 /// Unknown fields are ignored.
 #[derive(Clone, Debug, Default, serde::Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct GoogleCompat {
     /// Overrides the Gemini-version detection for strict tool sampling
-    /// (upstream #12321): Gemini 3+ models served under IDs without a version
-    /// need this to get strict tools, tool-call ids, and images inside
-    /// function responses.
+    /// (upstream #12321), including models served under unversioned IDs.
     supports_strict_mode: Option<bool>,
+    /// Selects `thinkingConfig.thinkingLevel` or token-based `thinkingBudget`.
+    thinking_config: Option<GoogleThinkingConfig>,
+    /// Whether function calls and responses carry the tool-call ID.
+    requires_tool_call_id: Option<bool>,
+}
+
+fn google_compat(model: &Model) -> GoogleCompat {
+    model
+        .compat
+        .as_ref()
+        .and_then(|value| serde_json::from_value(value.clone()).ok())
+        .unwrap_or_default()
 }
 
 /// Upstream `supportsGoogleStrictToolSampling`: explicit compat wins, else
 /// Gemini 3+ (by unanchored ID match, so `vendor-gemini-4-argon` counts).
 fn supports_google_strict_tool_sampling(model: &Model) -> bool {
-    let compat: GoogleCompat = model
-        .compat
-        .as_ref()
-        .and_then(|v| serde_json::from_value(v.clone()).ok())
-        .unwrap_or_default();
-    compat
+    google_compat(model)
         .supports_strict_mode
         .unwrap_or_else(|| gemini_major_version(&model.id).is_some_and(|major| major >= 3))
 }
 
-fn requires_tool_call_id(model_id: &str) -> bool {
-    model_id.starts_with("claude-")
-        || model_id.starts_with("gpt-oss-")
-        || gemini_major_version(model_id).is_some_and(|v| v >= 3)
+fn requires_tool_call_id(model: &Model) -> bool {
+    google_compat(model)
+        .requires_tool_call_id
+        .unwrap_or_else(|| {
+            model.id.starts_with("claude-")
+                || model.id.starts_with("gpt-oss-")
+                || gemini_major_version(&model.id).is_some_and(|version| version >= 3)
+        })
 }
 
 fn supports_multimodal_function_response(model_id: &str) -> bool {
@@ -104,13 +120,13 @@ fn supports_multimodal_function_response(model_id: &str) -> bool {
 fn is_valid_thought_signature(signature: &str) -> bool {
     !signature.is_empty()
         && signature.len().is_multiple_of(4)
-        && signature
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '/' || c == '=')
+        && signature.chars().all(|c| {
+            c.is_ascii_alphanumeric() || c == '+' || c == '/' || c == '-' || c == '_' || c == '='
+        })
 }
 
 pub(crate) fn convert_messages(model: &Model, context: &Context) -> Vec<Value> {
-    let needs_id = requires_tool_call_id(&model.id);
+    let needs_id = requires_tool_call_id(model);
     let normalize_tool_call_id = |id: &str| -> String {
         if !needs_id {
             return id.to_string();
@@ -415,11 +431,21 @@ fn is_gemma4(model_id: &str) -> bool {
     model_id.to_lowercase().contains("gemma-4") || model_id.to_lowercase().contains("gemma4")
 }
 
-fn uses_google_thinking_level(model_id: &str) -> bool {
+fn uses_google_thinking_level_by_id(model_id: &str) -> bool {
     is_gemini3_pro(model_id)
         || is_gemini3_flash(model_id)
         || gemini_major_version(model_id).is_some_and(|major| major >= 4)
         || is_gemma4(model_id)
+}
+
+/// Explicit compat selects the wire format even for an unversioned/aliased
+/// ID. Without it, preserve the existing model-ID inference.
+fn uses_google_thinking_level(model: &Model) -> bool {
+    match google_compat(model).thinking_config {
+        Some(GoogleThinkingConfig::Level) => true,
+        Some(GoogleThinkingConfig::Budget) => false,
+        None => uses_google_thinking_level_by_id(&model.id),
+    }
 }
 
 const GOOGLE_THINKING_LEVELS: [Option<ThinkingLevel>; 7] = [
@@ -514,7 +540,7 @@ fn google_api_level(level: ThinkingLevel) -> &'static str {
 }
 
 fn disabled_thinking_config(model: &Model) -> Result<Value, String> {
-    if !uses_google_thinking_level(model.id.as_str()) {
+    if !uses_google_thinking_level(model) {
         return Ok(json!({ "thinkingBudget": 0 }));
     }
     let fallback = clamp_google_thinking_level(model, None);
@@ -594,7 +620,7 @@ pub(crate) fn build_params(
             Some(Some(requested)) => {
                 let resolved = resolve_google_thinking_level(model, requested)?;
                 let mut thinking = json!({ "includeThoughts": true });
-                if uses_google_thinking_level(model.id.as_str()) {
+                if uses_google_thinking_level(model) {
                     thinking["thinkingLevel"] = json!(google_api_level(resolved));
                 } else {
                     thinking["thinkingBudget"] =
@@ -1042,6 +1068,8 @@ mod tests {
 
     fn model(id: &str) -> Model {
         Model {
+            rank: None,
+            label: None,
             id: id.to_string(),
             name: id.to_string(),
             api: "google-generative-ai".to_string(),
@@ -1208,6 +1236,74 @@ mod tests {
     }
 
     #[test]
+    fn explicit_thinking_config_and_tool_call_id_compat_override_model_ids() {
+        let context = Context {
+            messages: vec![Message::user("Hello")],
+            ..Default::default()
+        };
+        let mut helium = model("gemini-helium");
+        helium.reasoning = true;
+        helium.compat = Some(json!({ "thinkingConfig": "level" }));
+        let level = build_params(
+            &helium,
+            &context,
+            &StreamOptions {
+                reasoning: Some(ThinkingLevel::Minimal),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            level["thinkingConfig"],
+            json!({ "includeThoughts": true, "thinkingLevel": "MINIMAL" })
+        );
+        assert!(level["thinkingConfig"].get("thinkingBudget").is_none());
+
+        let mut argon = model("gemini-4-argon");
+        argon.reasoning = true;
+        argon.compat = Some(json!({ "thinkingConfig": "budget" }));
+        let budget = build_params(
+            &argon,
+            &context,
+            &StreamOptions {
+                reasoning: Some(ThinkingLevel::High),
+                thinking_budgets: Some(ThinkingBudgets {
+                    minimal: 1,
+                    low: 2,
+                    medium: 3,
+                    high: 1234,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            budget["thinkingConfig"],
+            json!({ "includeThoughts": true, "thinkingBudget": 1234 })
+        );
+        assert!(budget["thinkingConfig"].get("thinkingLevel").is_none());
+
+        let tool_context = Context {
+            messages: vec![tool_result("call:1", "read", "done", false)],
+            ..Default::default()
+        };
+        helium.compat = Some(json!({ "requiresToolCallId": true }));
+        let contents = convert_messages(&helium, &tool_context);
+        assert_eq!(
+            contents[0]["parts"][0]["functionResponse"]["id"],
+            json!("call:1")
+        );
+        let mut gemini3 = model("gemini-3-pro");
+        gemini3.compat = Some(json!({ "requiresToolCallId": false }));
+        let contents = convert_messages(&gemini3, &tool_context);
+        assert!(
+            contents[0]["parts"][0]["functionResponse"]
+                .get("id")
+                .is_none()
+        );
+    }
+
+    #[test]
     fn google_thinking_level_map_clamps_to_supported_levels() {
         let context = Context {
             messages: vec![Message::user("Hello")],
@@ -1333,6 +1429,40 @@ mod tests {
         let contents = convert_messages(&model("randomprefix-gemini-4-argon"), &context);
         let response = &contents[0]["parts"][0]["functionResponse"];
         assert_eq!(response["id"], "call:4");
+    }
+
+    #[test]
+    fn url_safe_base64_thought_signature_survives_same_model_replay() {
+        let model = model("gemini-3-pro");
+        let signature = "AY89a18tFAnVDb0ig_7rIyoV";
+        let mut assistant = AssistantMessage::pending(&model);
+        assistant.stop_reason = StopReason::ToolUse;
+        assistant.content = vec![ContentBlock::ToolCall {
+            id: "call_1".to_string(),
+            name: "read".to_string(),
+            arguments: json!({ "path": "a.rs" }),
+            arguments_error: None,
+            thought_signature: Some(signature.to_string()),
+            namespace: None,
+        }];
+        let context = Context {
+            messages: vec![
+                Message::user("read a file"),
+                Message::Assistant(assistant),
+                tool_result("call_1", "read", "done", false),
+            ],
+            ..Default::default()
+        };
+
+        let contents = convert_messages(&model, &context);
+        let model_turn = contents
+            .iter()
+            .find(|content| content["role"] == "model")
+            .unwrap();
+        assert_eq!(model_turn["parts"][0]["thoughtSignature"], json!(signature));
+        // The existing length rule still rejects unpadded signatures whose
+        // length is not a multiple of four.
+        assert!(!is_valid_thought_signature("AY89a18tFAnVDb0ig_7rIyo"));
     }
 
     #[test]

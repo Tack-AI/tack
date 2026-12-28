@@ -11,7 +11,7 @@ use crate::edit_diff::{
     detect_line_ending, generate_diff_string, generate_unified_patch, normalize_to_lf,
     restore_line_endings, split_bom,
 };
-use crate::path_utils::resolve_to_cwd;
+use crate::path_utils::resolve_read_candidate;
 use crate::services::ToolServices;
 
 #[derive(Clone, Debug, Deserialize, schemars::JsonSchema)]
@@ -252,16 +252,20 @@ impl AgentTool for EditTool {
                 "Edit tool input is invalid. edits must contain at least one replacement.".into(),
             );
         }
-        let absolute = resolve_to_cwd(&params.path, &self.services.cwd);
-
         let _guard = self.services.mutation_lock.lock().await;
         if cancel.is_cancelled() {
             return Err("Operation aborted".to_string());
         }
 
+        // Resolve inside the mutation queue: a later write must not change
+        // which spelling this edit selects while it is waiting.
+        let resolved = resolve_read_candidate(&params.path, &self.services.cwd);
+        let absolute = resolved.absolute_path;
+        let shown = resolved.spelling;
+
         let raw = tokio::fs::read(&absolute)
             .await
-            .map_err(|e| format!("Could not edit file: {}. {e}", params.path))?;
+            .map_err(|e| format!("Could not edit file: {shown}. {e}"))?;
         if cancel.is_cancelled() {
             return Err("Operation aborted".to_string());
         }
@@ -270,8 +274,7 @@ impl AgentTool for EditTool {
         // silently corrupt the original bytes.
         let raw_content = std::str::from_utf8(&raw).map_err(|_| {
             format!(
-                "Could not edit file: {}. File is not valid UTF-8 (binary or another encoding); refusing to edit to avoid corrupting it.",
-                params.path
+                "Could not edit file: {shown}. File is not valid UTF-8 (binary or another encoding); refusing to edit to avoid corrupting it.",
             )
         })?;
 
@@ -302,7 +305,7 @@ impl AgentTool for EditTool {
         // the async worker. The cost circuit breaker in edit_fuzzy
         // bounds the worst case; everything moved into the closure is
         // owned, and the error is a plain String.
-        let match_path = params.path.clone();
+        let match_path = shown.clone();
         let applied = tokio::task::spawn_blocking(move || {
             apply_edits_to_normalized_content(&normalized, &edits, &match_path)
         })
@@ -319,22 +322,21 @@ impl AgentTool for EditTool {
         );
         tokio::fs::write(&absolute, final_content)
             .await
-            .map_err(|e| format!("Could not write file: {}. {e}", params.path))?;
+            .map_err(|e| format!("Could not write file: {shown}. {e}"))?;
         if cancel.is_cancelled() {
             return Err("Operation aborted".to_string());
         }
 
         let diff = generate_diff_string(&applied.base_content, &applied.new_content, 4);
-        let patch =
-            generate_unified_patch(&params.path, &applied.base_content, &applied.new_content, 4);
+        let patch = generate_unified_patch(&shown, &applied.base_content, &applied.new_content, 4);
 
         // LSP feedback loop: surface fresh diagnostics with the edit result
         // so the model sees breakage immediately (lock released first — the
         // diagnostics wait must not serialize other file operations).
         drop(_guard);
         let mut message = format!(
-            "Successfully replaced {} block(s) in {}.",
-            applied.replacements, params.path
+            "Successfully replaced {} block(s) in {shown}.",
+            applied.replacements
         );
         if !diff.diff.is_empty() {
             message.push_str("\n\n");

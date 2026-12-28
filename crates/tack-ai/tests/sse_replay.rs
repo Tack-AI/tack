@@ -66,6 +66,8 @@ async fn serve_once_with_capture(
 
 fn anthropic_model(base_url: &str) -> Model {
     Model {
+        rank: None,
+        label: None,
         id: "claude-test".to_string(),
         name: "Claude Test".to_string(),
         api: "anthropic-messages".to_string(),
@@ -91,6 +93,8 @@ fn anthropic_model(base_url: &str) -> Model {
 
 fn openai_model(base_url: &str) -> Model {
     Model {
+        rank: None,
+        label: None,
         id: "gpt-test".to_string(),
         name: "GPT Test".to_string(),
         api: "openai-completions".to_string(),
@@ -606,4 +610,200 @@ async fn openai_reasoning_details_win_over_opaque() {
     );
     assert!(assistant_msg.get("reasoning_opaque").is_none());
     assert!(assistant_msg.get("reasoning_text").is_none());
+}
+
+fn openrouter_model(base_url: &str) -> Model {
+    let mut model = openai_model(base_url);
+    model.id = "google/gemini-test".to_string();
+    model.provider = "openrouter".to_string();
+    model.reasoning = true;
+    model
+}
+
+/// Signature-only wire deltas are normalized for storage, and entries at
+/// different indexes retain their own signatures through the next replay.
+#[tokio::test]
+async fn openai_reasoning_details_preserve_signature_only_entries_and_indexes() {
+    const SSE: &str = concat!(
+        "data: {\"id\":\"r1\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":null,\"signature\":\"S0\",\"format\":\"anthropic-claude-v1\",\"index\":0}]}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"Checking the calendar.\",\"format\":\"anthropic-claude-v1\",\"index\":1}]}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"signature\":\"S1\",\"format\":\"anthropic-claude-v1\",\"index\":1}]}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\",\"native_finish_reason\":\"STOP\"}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let base_url = serve_once("text/event-stream", SSE).await;
+    let model = openrouter_model(&base_url);
+    let assistant = provider_for(&model)
+        .unwrap()
+        .stream(&model, &test_context(), test_options())
+        .result()
+        .await;
+    assert_eq!(assistant.stop_reason, StopReason::ToolUse);
+    assert_eq!(
+        assistant.raw_stop_reason.as_deref(),
+        Some("tool_calls.STOP")
+    );
+
+    let expected = json!([
+        {
+            "type": "reasoning.text",
+            "text": "",
+            "signature": "S0",
+            "format": "anthropic-claude-v1",
+            "index": 0,
+        },
+        {
+            "type": "reasoning.text",
+            "text": "Checking the calendar.",
+            "signature": "S1",
+            "format": "anthropic-claude-v1",
+            "index": 1,
+        }
+    ]);
+    let signature = assistant
+        .content
+        .iter()
+        .find_map(|block| match block {
+            ContentBlock::Thinking {
+                thinking_signature, ..
+            } => thinking_signature.as_ref(),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(signature).unwrap(),
+        expected
+    );
+
+    let (base2, captured) = serve_once_with_capture("text/event-stream", "data: [DONE]\n\n").await;
+    let model2 = openrouter_model(&base2);
+    let context = Context {
+        messages: vec![Message::user("q"), Message::Assistant(assistant)],
+        ..Default::default()
+    };
+    let _ = provider_for(&model2)
+        .unwrap()
+        .stream(&model2, &context, test_options())
+        .result()
+        .await;
+    let body: serde_json::Value = serde_json::from_str(&captured.await.unwrap()).unwrap();
+    let assistant_msg = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "assistant")
+        .unwrap();
+    assert_eq!(assistant_msg["reasoning_details"], expected);
+}
+
+#[tokio::test]
+async fn openrouter_reasoning_only_malformed_response_is_retryable_empty_response() {
+    const SSE: &str = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"Let me think.\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\",\"native_finish_reason\":\"MALFORMED_RESPONSE\"}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let base_url = serve_once("text/event-stream", SSE).await;
+    let model = openrouter_model(&base_url);
+    let message = provider_for(&model)
+        .unwrap()
+        .stream(&model, &test_context(), test_options())
+        .result()
+        .await;
+
+    assert_eq!(message.stop_reason, StopReason::Error);
+    assert_eq!(
+        message.raw_stop_reason.as_deref(),
+        Some("stop.MALFORMED_RESPONSE")
+    );
+    assert_eq!(
+        message.error_message.as_deref(),
+        Some("OpenRouter returned an empty response (native_finish_reason: MALFORMED_RESPONSE)")
+    );
+    assert!(tack_ai::retry::is_retryable_assistant_error(&message));
+}
+
+#[tokio::test]
+async fn openrouter_only_malformed_response_expands_empty_stop_retries() {
+    for native in ["end_turn", "OTHER", "SAFETY"] {
+        let body = Box::leak(
+            format!(
+                "data: {{\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\",\"native_finish_reason\":\"{native}\"}}]}}\n\ndata: [DONE]\n\n"
+            )
+            .into_boxed_str(),
+        );
+        let base_url = serve_once("text/event-stream", body).await;
+        let model = openrouter_model(&base_url);
+        let message = provider_for(&model)
+            .unwrap()
+            .stream(&model, &test_context(), test_options())
+            .result()
+            .await;
+        assert_eq!(message.stop_reason, StopReason::Stop, "native={native}");
+        assert_eq!(
+            message.raw_stop_reason.as_deref(),
+            Some(format!("stop.{native}").as_str())
+        );
+        assert_eq!(message.error_message, None);
+    }
+
+    const VISIBLE_TEXT: &str = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Done.\"}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\",\"native_finish_reason\":\"malformed_response\"}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let base_url = serve_once("text/event-stream", VISIBLE_TEXT).await;
+    let model = openrouter_model(&base_url);
+    let message = provider_for(&model)
+        .unwrap()
+        .stream(&model, &test_context(), test_options())
+        .result()
+        .await;
+    assert_eq!(message.stop_reason, StopReason::Stop);
+    assert_eq!(
+        message.raw_stop_reason.as_deref(),
+        Some("stop.malformed_response")
+    );
+    assert_eq!(message.error_message, None);
+}
+
+#[tokio::test]
+async fn openrouter_native_reason_survives_repeated_finish_and_other_providers_ignore_it() {
+    const OPENROUTER_ERROR: &str = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"error\",\"native_finish_reason\":\"MALFORMED_FUNCTION_CALL\"}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"error\"}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let base_url = serve_once("text/event-stream", OPENROUTER_ERROR).await;
+    let model = openrouter_model(&base_url);
+    let message = provider_for(&model)
+        .unwrap()
+        .stream(&model, &test_context(), test_options())
+        .result()
+        .await;
+    assert_eq!(
+        message.raw_stop_reason.as_deref(),
+        Some("error.MALFORMED_FUNCTION_CALL")
+    );
+    assert_eq!(
+        message.error_message.as_deref(),
+        Some("Provider finish_reason: error (native_finish_reason: MALFORMED_FUNCTION_CALL)")
+    );
+    assert!(tack_ai::retry::is_retryable_assistant_error(&message));
+
+    const OTHER_PROVIDER: &str = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\",\"native_finish_reason\":\"MALFORMED_RESPONSE\"}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let base_url = serve_once("text/event-stream", OTHER_PROVIDER).await;
+    let model = openai_model(&base_url);
+    let message = provider_for(&model)
+        .unwrap()
+        .stream(&model, &test_context(), test_options())
+        .result()
+        .await;
+    assert_eq!(message.stop_reason, StopReason::Stop);
+    assert_eq!(message.raw_stop_reason.as_deref(), Some("stop"));
+    assert_eq!(message.error_message, None);
 }

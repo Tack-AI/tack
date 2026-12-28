@@ -950,6 +950,43 @@ impl SessionManager {
         })
     }
 
+    /// Record model usage that is not part of the model-visible transcript,
+    /// such as an extension's independent session or a subagent run.
+    pub fn append_usage(
+        &mut self,
+        kind: &str,
+        provider: &str,
+        model: &str,
+        usage: Usage,
+        note: Option<String>,
+    ) -> Result<String, SessionError> {
+        self.append_usage_attributed(kind, provider, model, usage, note, None)
+    }
+
+    /// [`Self::append_usage`] plus the independent session entry whose usage this
+    /// record supersedes for accounting.
+    pub fn append_usage_attributed(
+        &mut self,
+        kind: &str,
+        provider: &str,
+        model: &str,
+        usage: Usage,
+        note: Option<String>,
+        child_session: Option<crate::UsageAttribution>,
+    ) -> Result<String, SessionError> {
+        self.push_entry(SessionEntry::Usage {
+            id: self.next_id(),
+            parent_id: None,
+            timestamp: now_iso(),
+            kind: kind.to_string(),
+            provider: provider.to_string(),
+            model: model.to_string(),
+            usage,
+            note,
+            child_session,
+        })
+    }
+
     pub fn append_custom_entry(
         &mut self,
         custom_type: &str,
@@ -1069,7 +1106,7 @@ impl SessionManager {
     }
 
     /// Aggregate token/cost totals over the active path (assistant usage
-    /// plus compaction/branch-summary LLM usage).
+    /// plus compaction/branch-summary and externally-recorded LLM usage).
     pub fn session_totals(&self) -> Usage {
         let mut total = Usage::zero();
         for entry in self.build_session_path() {
@@ -1089,6 +1126,7 @@ impl SessionManager {
                 }
                 SessionEntry::Compaction { usage, .. } => usage.as_ref(),
                 SessionEntry::BranchSummary { usage, .. } => usage.as_ref(),
+                SessionEntry::Usage { usage, .. } => Some(usage),
                 _ => None,
             };
             if let Some(u) = usage {
@@ -1096,6 +1134,13 @@ impl SessionManager {
                 total.output += u.output;
                 total.cache_read += u.cache_read;
                 total.cache_write += u.cache_write;
+                if u.cache_write_1h.is_some() {
+                    total.cache_write_1h =
+                        Some(total.cache_write_1h.unwrap_or(0) + u.cache_write_1h.unwrap_or(0));
+                }
+                if u.reasoning.is_some() {
+                    total.reasoning = Some(total.reasoning.unwrap_or(0) + u.reasoning.unwrap_or(0));
+                }
                 total.total_tokens += u.total_tokens;
                 total.cost.input += u.cost.input;
                 total.cost.output += u.cost.output;

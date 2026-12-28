@@ -268,6 +268,8 @@ mod tests {
 
     fn bare_model(api: &str) -> Model {
         Model {
+            rank: None,
+            label: None,
             id: "m".into(),
             name: "m".into(),
             api: api.to_string(),

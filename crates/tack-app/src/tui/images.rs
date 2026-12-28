@@ -210,6 +210,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("notes.txt"), "hello file").unwrap();
         let model = Model {
+            rank: None,
+            label: None,
             id: "m".into(),
             name: "m".into(),
             api: "anthropic-messages".into(),

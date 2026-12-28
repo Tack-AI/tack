@@ -16,6 +16,8 @@ fn mock_model() -> Model {
 
 fn model_with_id(id: &str) -> Model {
     Model {
+        rank: None,
+        label: None,
         provider: "codebuddy".into(),
         id: id.into(),
         name: "Mock Model".into(),

@@ -149,6 +149,8 @@ impl AgentTool for MockTool {
 
 fn test_model() -> Model {
     Model {
+        rank: None,
+        label: None,
         id: "mock".to_string(),
         name: "Mock".to_string(),
         api: "mock".to_string(),
@@ -205,6 +207,7 @@ fn make_config(provider: Arc<dyn Provider>, hooks: Arc<dyn AgentHooks>) -> Agent
         fallback_models: Vec::new(),
         tool_pool: Vec::new(),
         dynamic_tool_pool: None,
+        missing_tool_error: None,
         retry_cancel: None,
     }
 }
@@ -410,22 +413,48 @@ async fn malformed_final_tool_arguments_are_returned_without_execution() {
 
 #[tokio::test]
 async fn fallback_chain_recovers_from_rate_limit() {
+    struct RecordExtensionPrompts(Arc<Mutex<Vec<String>>>);
+    #[async_trait]
+    impl AgentHooks for RecordExtensionPrompts {
+        async fn transform_context_with_system(
+            &self,
+            messages: &[AgentMessage],
+        ) -> Option<Vec<AgentMessage>> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(tack_ai::transcript::get_current_system_prompt(messages));
+            None
+        }
+    }
+
     let mut error = AssistantMessage::pending(&test_model());
     error.stop_reason = StopReason::Error;
     error.error_message = Some("HTTP 429: rate limit exceeded".into());
     let provider = ScriptedProvider::with_scripts(vec![error, assistant_text("recovered")]);
+    let seen = provider.seen_contexts.clone();
+    let extension_prompts = Arc::new(Mutex::new(Vec::new()));
 
     let mut fallback = test_model();
     fallback.id = "fallback-model".into();
-    // provider_for("mock") resolves to nothing, so the loop keeps the
-    // scripted provider — exactly what this test wants to observe.
-    let mut config = make_config(provider, Arc::new(NoopHooks));
+    fallback.name = "Fallback".into();
+    fallback.provider = "fallback-provider".into();
+    // provider_for("fallback-provider") resolves to nothing, so the loop
+    // keeps the scripted provider — exactly what this test wants to observe.
+    let mut config = make_config(
+        provider,
+        Arc::new(RecordExtensionPrompts(extension_prompts.clone())),
+    );
     config.fallback_models = vec![fallback];
+    let initial_prompt = format!(
+        "You are custom.\n<model>\nproject documentation, not identity\n</model>\n\n{}",
+        render_model_section(&test_model())
+    );
 
     let stream = agent_loop(
         vec![AgentMessage::user("go")],
         AgentContext {
-            system_prompt: None,
+            system_prompt: Some(initial_prompt),
             messages: vec![],
             tools: vec![],
         },
@@ -448,6 +477,32 @@ async fn fallback_chain_recovers_from_rate_limit() {
     let last = messages.last().expect("messages");
     assert!(matches!(last, AgentMessage::Assistant(a) if a.stop_reason == StopReason::Stop));
     assert!(matches!(last, AgentMessage::Assistant(a) if a.text() == "recovered"));
+
+    let requests = seen.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let first_prompt = requests[0].system_prompt.as_deref().unwrap();
+    let retry_prompt = requests[1].system_prompt.as_deref().unwrap();
+    assert!(first_prompt.contains("You are powered by the model Mock (id: mock, provider: mock)."));
+    assert!(retry_prompt.starts_with(
+        "You are custom.\n<model>\nproject documentation, not identity\n</model>\n\n"
+    ));
+    assert!(
+        retry_prompt.contains(
+            "<model>\nYou are powered by the model Fallback (id: fallback-model, provider: fallback-provider).\n</model>"
+        ),
+        "retry prompt: {retry_prompt}"
+    );
+    assert!(retry_prompt.contains("project documentation, not identity"));
+    assert!(!retry_prompt.contains("model Mock"));
+    drop(requests);
+
+    // Full-system extension transforms see the same fresh prompt as the
+    // provider, including after the in-run model switch.
+    let extension_prompts = extension_prompts.lock().unwrap();
+    assert_eq!(extension_prompts.len(), 2);
+    assert!(extension_prompts[0].contains("model Mock"));
+    assert!(extension_prompts[1].contains("model Fallback"));
+    assert!(!extension_prompts[1].contains("model Mock"));
 }
 
 #[tokio::test]
@@ -900,6 +955,76 @@ async fn unknown_tool_gets_error_result() {
         panic!()
     };
     assert!(text.contains("not found"));
+}
+
+#[tokio::test]
+async fn missing_tool_error_is_actionable_without_executing_or_activating_pool_tools() {
+    let provider = ScriptedProvider::with_scripts(vec![
+        assistant_with_tool_calls(&[
+            ("t1", "deferred", json!({"query": "docs"})),
+            ("t2", "ghost", json!({})),
+        ]),
+        assistant_text("ok"),
+    ]);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let deferred = Arc::new(MockTool {
+        name: "deferred",
+        delay: Duration::ZERO,
+        calls: calls.clone(),
+        terminate: false,
+    });
+    let hook_calls = Arc::new(Mutex::new(Vec::new()));
+    let hook_calls_for_closure = hook_calls.clone();
+    let mut config = make_config(provider, Arc::new(NoopHooks));
+    config.tool_pool = vec![deferred];
+    config.missing_tool_error = Some(Arc::new(move |call| {
+        hook_calls_for_closure.lock().unwrap().push(format!(
+            "{}:{}:{}",
+            call.tool_call_id, call.tool_name, call.args
+        ));
+        (call.tool_name == "deferred").then(|| "call tool_search first".to_string())
+    }));
+
+    let stream = agent_loop(
+        vec![AgentMessage::user("go")],
+        AgentContext {
+            system_prompt: None,
+            messages: vec![],
+            tools: vec![],
+        },
+        config,
+        CancellationToken::new(),
+    );
+    let (_, messages) = collect_events(stream).await;
+
+    assert!(
+        calls.lock().unwrap().is_empty(),
+        "a missing-tool diagnostic must never execute the deferred tool"
+    );
+    let results: Vec<&ToolResultMessage> = messages
+        .iter()
+        .filter_map(|message| match message {
+            AgentMessage::ToolResult(result) => Some(result),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results.len(), 2);
+    fn result_text(result: &ToolResultMessage) -> &str {
+        match &result.content[0] {
+            InputContentBlock::Text { text, .. } => text.as_str(),
+            other => panic!("expected text tool result, got {other:?}"),
+        }
+    }
+    assert_eq!(result_text(results[0]), "call tool_search first");
+    assert_eq!(result_text(results[1]), "Tool ghost not found");
+    assert!(results.iter().all(|result| result.is_error));
+    assert_eq!(
+        *hook_calls.lock().unwrap(),
+        [
+            "t1:deferred:{\"query\":\"docs\"}".to_string(),
+            "t2:ghost:{}".to_string(),
+        ]
+    );
 }
 
 /// Regression: the fallback retry must happen even when the failing turn

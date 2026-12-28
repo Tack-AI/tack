@@ -229,6 +229,8 @@ mod tests {
 
     fn bare_model(provider: &str) -> Model {
         Model {
+            rank: None,
+            label: None,
             id: "m".into(),
             name: "m".into(),
             api: EXT_PROVIDER_BRIDGE_API.to_string(),

@@ -82,6 +82,13 @@ static ZAI_USAGE_LIMIT_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)"code"\s*:\s*"?1308(?:[^0-9]|$)"#).expect("z.ai usage limit pattern compiles")
 });
 
+/// Bedrock's ThrottlingException formatter uses this exact prefix (the Rust
+/// event-stream adapter adds `Bedrock `). Keep it anchored so a validation
+/// error merely quoting "Throttling error:" does not become retryable.
+static BEDROCK_THROTTLING_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^(?:bedrock )?throttling error:").expect("Bedrock throttling pattern compiles")
+});
+
 const RETRYABLE_PATTERNS: &[&str] = &[
     "overloaded",
     // Azure peak-load capacity errors (TS #9669).
@@ -143,7 +150,12 @@ const RETRYABLE_PATTERNS: &[&str] = &[
     "stream ended before message_stop",
     "stream ended before a terminal response event",
     "http2 request did not get a response",
+    "upstream sse stream failed",
     "provider finish_reason: error",
+    "provider stopped with: malformed_response",
+    // Claude 5.6+: discard the unconformable reply; the Anthropic adapter
+    // marks preferred strict tools non-strict before this retry.
+    "schema_enforcement_failed",
     "returned an empty response",
     "stopped before completing the response",
     "ended the response before it was complete",
@@ -246,7 +258,9 @@ pub(crate) fn is_retryable_error_message(error: &str) -> bool {
     if contains_any(error, NON_RETRYABLE_PATTERNS) || ZAI_USAGE_LIMIT_PATTERN.is_match(error) {
         return false;
     }
-    ANTHROPIC_API_ERROR_PATTERN.is_match(error) || contains_any(error, RETRYABLE_PATTERNS)
+    ANTHROPIC_API_ERROR_PATTERN.is_match(error)
+        || BEDROCK_THROTTLING_PATTERN.is_match(error)
+        || contains_any(error, RETRYABLE_PATTERNS)
 }
 
 /// Classify whether a failed assistant message looks like a transient
@@ -550,6 +564,8 @@ mod tests {
 
     fn error_message(text: &str) -> AssistantMessage {
         let mut message = AssistantMessage::pending(&Model {
+            rank: None,
+            label: None,
             id: "m".into(),
             name: "m".into(),
             api: "anthropic-messages".into(),
@@ -672,6 +688,35 @@ mod tests {
                 is_retryable_assistant_error(&error_message(error)),
                 expected,
                 "unexpected classification for: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn new_provider_patterns_are_precise_and_quota_still_wins() {
+        for error in [
+            "Provider stopped with: MALFORMED_RESPONSE",
+            "upstream_error: upstream SSE stream failed",
+            "Throttling error: Too many tokens, please wait before trying again.",
+            "Throttling error: Too many requests, please wait before trying again.",
+            "Bedrock Throttling error: Too many tokens, please wait before trying again.",
+        ] {
+            assert!(
+                is_retryable_assistant_error(&error_message(error)),
+                "expected retryable: {error}"
+            );
+        }
+
+        for error in [
+            "Provider stopped with: MALFORMED_FUNCTION_CALL",
+            "Provider stopped with: SAFETY",
+            "Validation error: unexpected Throttling error: prefix",
+            "Throttling error: 503 billing account is closed",
+            "upstream_error: upstream SSE stream failed; quota exceeded",
+        ] {
+            assert!(
+                !is_retryable_assistant_error(&error_message(error)),
+                "expected non-retryable: {error}"
             );
         }
     }

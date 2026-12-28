@@ -189,6 +189,9 @@ pub mod method {
     /// \[plugin-to-host\] Append a custom entry to the current session (requires the sessionControl host capability).
     pub const SESSION_APPEND_ENTRY: &str = "session/appendEntry";
 
+    /// \[plugin-to-host\] Record model-attributed usage outside the model-visible transcript (requires the sessionControl host capability).
+    pub const SESSION_APPEND_USAGE: &str = "session/appendUsage";
+
     /// \[plugin-to-host\] Versioned read-only session digest. historyVersion and compactionRevision let the plugin detect staleness between calls without re-fetching.
     pub const SNAPSHOT_GET: &str = "snapshot/get";
 
@@ -267,6 +270,24 @@ pub struct AppendEntryParams {
     #[serde(rename = "data")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<Value>,
+}
+
+/// session/appendUsage params: record usage that must not become an LLM context or transcript message.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct AppendUsageParams {
+    /// Usage source, for example subagent or cache_warm.
+    #[serde(rename = "kind")]
+    pub kind: String,
+    #[serde(rename = "model")]
+    pub model: String,
+    /// Optional human-readable qualifier.
+    #[serde(rename = "note")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(rename = "provider")]
+    pub provider: String,
+    #[serde(rename = "usage")]
+    pub usage: Usage,
 }
 
 /// A claimed approval decision (a null method result passes to the next reviewer).
@@ -969,6 +990,44 @@ pub struct UiSelectParams {
     pub options: Vec<String>,
     #[serde(rename = "title")]
     pub title: String,
+}
+
+/// Token and cost accounting in pi's provider-shaped Usage format.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Usage {
+    #[serde(rename = "cacheRead")]
+    pub cache_read: u64,
+    #[serde(rename = "cacheWrite")]
+    pub cache_write: u64,
+    #[serde(rename = "cacheWrite1h")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write1h: Option<u64>,
+    #[serde(rename = "cost")]
+    pub cost: UsageCost,
+    #[serde(rename = "input")]
+    pub input: u64,
+    #[serde(rename = "output")]
+    pub output: u64,
+    #[serde(rename = "reasoning")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<u64>,
+    #[serde(rename = "totalTokens")]
+    pub total_tokens: u64,
+}
+
+/// Provider-reported or calculated cost breakdown for a usage record.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct UsageCost {
+    #[serde(rename = "cacheRead")]
+    pub cache_read: f64,
+    #[serde(rename = "cacheWrite")]
+    pub cache_write: f64,
+    #[serde(rename = "input")]
+    pub input: f64,
+    #[serde(rename = "output")]
+    pub output: f64,
+    #[serde(rename = "total")]
+    pub total: f64,
 }
 
 /// Interception verdict. deny carries reason (becomes the error tool result); rewrite carries arguments (the full replacement).

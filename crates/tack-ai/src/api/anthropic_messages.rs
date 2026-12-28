@@ -382,11 +382,61 @@ fn convert_messages(
     params
 }
 
+const ANTHROPIC_STRICT_UNSUPPORTED_KEYWORDS: &[&str] = &[
+    "minimum",
+    "maximum",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
+    "multipleOf",
+    "maxItems",
+    "uniqueItems",
+    "minContains",
+    "maxContains",
+    "minProperties",
+    "maxProperties",
+];
+const ANTHROPIC_STRICT_STRING_FORMATS: &[&str] = &[
+    "date-time",
+    "time",
+    "date",
+    "duration",
+    "email",
+    "hostname",
+    "uri",
+    "ipv4",
+    "ipv6",
+    "uuid",
+];
+
+fn is_anthropic_strict_unsupported_keyword(key: &str, value: &Value) -> bool {
+    if ANTHROPIC_STRICT_UNSUPPORTED_KEYWORDS.contains(&key) {
+        return true;
+    }
+    if key == "minItems" {
+        return value != &json!(0) && value != &json!(1);
+    }
+    key == "format"
+        && value
+            .as_str()
+            .is_none_or(|format| !ANTHROPIC_STRICT_STRING_FORMATS.contains(&format))
+}
+
+#[cfg(test)]
 fn convert_tools(
     tools: &[ToolDefinition],
     cache_control: Option<&Value>,
     defer_capable: bool,
     compat: &AnthropicCompat,
+) -> Result<Vec<Value>, String> {
+    convert_tools_with_policy(tools, cache_control, defer_capable, compat, false)
+}
+
+fn convert_tools_with_policy(
+    tools: &[ToolDefinition],
+    cache_control: Option<&Value>,
+    defer_capable: bool,
+    compat: &AnthropicCompat,
+    disable_preferred_strict_tools: bool,
 ) -> Result<Vec<Value>, String> {
     let eager = compat.supports_eager_tool_input_streaming.unwrap_or(true);
     let cache_on_tools = compat.supports_cache_control_on_tools.unwrap_or(true);
@@ -395,14 +445,25 @@ fn convert_tools(
         .iter()
         .enumerate()
         .map(|(index, tool)| {
-            // TS convertTools: strict resolution ("require" violations throw)
-            // and the strict schema merged into input_schema.
-            let strict =
-                crate::constrained_sampling::resolve_json_schema_strict(tool, supports_strict)?
-                    == Some(true);
+            // Only `prefer` can be downgraded after a provider rejection.
+            // `require` continues through strict resolution and still fails.
+            let strict = if disable_preferred_strict_tools
+                && crate::constrained_sampling::prefers_json_schema_strict_sampling(tool)
+            {
+                None
+            } else {
+                crate::constrained_sampling::resolve_json_schema_strict_with(
+                    tool,
+                    supports_strict,
+                    &is_anthropic_strict_unsupported_keyword,
+                )?
+            } == Some(true);
             let schema = if strict {
-                crate::constrained_sampling::make_strict_json_schema(&tool.parameters)
-                    .map_err(|e| format!("Tool \"{}\": {e}", tool.name))?
+                crate::constrained_sampling::make_strict_json_schema_with(
+                    &tool.parameters,
+                    &is_anthropic_strict_unsupported_keyword,
+                )
+                .map_err(|e| format!("Tool \"{}\": {e}", tool.name))?
             } else {
                 tool.parameters.clone()
             };
@@ -457,6 +518,13 @@ fn convert_tools(
         .collect()
 }
 
+struct BuiltParams {
+    params: Value,
+    /// True only when a `prefer` tool was actually emitted in strict mode.
+    has_preferred_strict_tools: bool,
+}
+
+#[cfg(test)]
 fn build_params(
     model: &Model,
     context: &Context,
@@ -465,6 +533,21 @@ fn build_params(
     compat: &AnthropicCompat,
     retention: CacheRetention,
 ) -> Result<Value, String> {
+    Ok(
+        build_params_with_policy(model, context, is_oauth, options, compat, retention, false)?
+            .params,
+    )
+}
+
+fn build_params_with_policy(
+    model: &Model,
+    context: &Context,
+    is_oauth: bool,
+    options: &StreamOptions,
+    compat: &AnthropicCompat,
+    retention: CacheRetention,
+    disable_preferred_strict_tools: bool,
+) -> Result<BuiltParams, String> {
     let cc = cache_control(retention, compat);
     // Top-level mode (Moonshot/Kimi): body markers are server-ignored, so
     // skip them and emit the request-level field at the end instead.
@@ -523,13 +606,25 @@ fn build_params(
         params["temperature"] = json!(temperature);
     }
 
+    let mut has_preferred_strict_tools = false;
     if !context.tools.is_empty() {
-        params["tools"] = Value::Array(convert_tools(
+        let converted = convert_tools_with_policy(
             &context.tools,
             block_cc,
             defer_capable,
             compat,
-        )?);
+            disable_preferred_strict_tools,
+        )?;
+        has_preferred_strict_tools =
+            context
+                .tools
+                .iter()
+                .zip(converted.iter())
+                .any(|(tool, definition)| {
+                    definition["strict"] == json!(true)
+                        && crate::constrained_sampling::prefers_json_schema_strict_sampling(tool)
+                });
+        params["tools"] = Value::Array(converted);
     }
 
     if model.reasoning {
@@ -590,8 +685,13 @@ fn build_params(
         params["cache_control"] = cc;
     }
 
-    Ok(params)
+    Ok(BuiltParams {
+        params,
+        has_preferred_strict_tools,
+    })
 }
+
+const SCHEMA_ENFORCEMENT_FAILED: &str = "schema_enforcement_failed";
 
 fn map_stop_reason(
     reason: &str,
@@ -613,8 +713,61 @@ fn map_stop_reason(
             StopReason::Error,
             Some("Provider stopped with: sensitive".to_string()),
         ),
+        SCHEMA_ENFORCEMENT_FAILED => (
+            StopReason::Error,
+            Some(format!(
+                "Claude's output did not match a strict schema ({SCHEMA_ENFORCEMENT_FAILED}); the request can be sent again"
+            )),
+        ),
         other => return Err(format!("Unhandled stop reason: {other}")),
     })
+}
+
+fn append_strict_fallback_diagnostic(
+    output: &mut AssistantMessage,
+    reason: &str,
+    error_message: Option<String>,
+) {
+    let diagnostic = crate::types::AssistantMessageDiagnostic {
+        diagnostic_type: "anthropic_strict_tools_fallback".to_string(),
+        timestamp: crate::types::now_millis(),
+        error: error_message.map(|message| crate::types::DiagnosticErrorInfo {
+            name: None,
+            message,
+            stack: None,
+            code: None,
+        }),
+        details: Some(BTreeMap::from([("reason".to_string(), json!(reason))])),
+    };
+    output
+        .diagnostics
+        .get_or_insert_with(Vec::new)
+        .push(diagnostic);
+}
+
+/// `send_with_retry` returns permanent HTTP failures as formatted text. Only
+/// a real Anthropic 400 invalid_request_error is eligible for downgrade;
+/// similarly worded transport errors, SSE errors, and hook errors are not.
+fn initial_strict_rejection_reason(
+    error: &crate::api::ApiError,
+) -> Option<crate::api::strict_tool_rejections::StrictToolRejectionReason> {
+    let crate::api::ApiError::Failed(message) = error else {
+        return None;
+    };
+    let (status, body) = message.split_once(": ")?;
+    if status != "400" && !status.starts_with("400 ") {
+        return None;
+    }
+    let value: Value = serde_json::from_str(body).ok()?;
+    let provider_error = value.get("error").unwrap_or(&value);
+    if provider_error.get("type").and_then(Value::as_str) != Some("invalid_request_error") {
+        return None;
+    }
+    let provider_message = provider_error
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or(message);
+    crate::api::strict_tool_rejections::strict_tool_rejection_reason(provider_message)
 }
 
 /// Streaming block bookkeeping: maps Anthropic content-block indices to
@@ -698,13 +851,6 @@ async fn run(
 
     let compat = AnthropicCompat::for_model(&model);
     let retention = resolve_cache_retention(&options);
-    let params = match build_params(&model, &context, is_oauth, &options, &compat, retention) {
-        Ok(p) => p,
-        Err(e) => {
-            coalescer.flush_into(&sender, &output);
-            fail!(output, sender, e, false);
-        }
-    };
 
     // --- request ---
     let client = crate::api::http_client();
@@ -726,77 +872,126 @@ async fn run(
         betas.push(INTERLEAVED_THINKING_BETA.to_string());
     }
 
-    let build_request = || {
-        let mut request = client
-            .post(&url)
-            .header("content-type", "application/json")
-            .header("accept", "application/json")
-            .header("anthropic-version", ANTHROPIC_VERSION);
-        if !betas.is_empty() {
-            request = request.header("anthropic-beta", betas.join(","));
-        }
-        // Auth headers.
-        if let Some(key) = &api_key {
-            if is_oauth {
-                request = request
-                    .header("authorization", format!("Bearer {key}"))
-                    .header("user-agent", format!("claude-cli/{CLAUDE_CODE_VERSION}"))
-                    .header("x-app", "cli");
-            } else {
-                request = request
-                    .header("x-api-key", key)
-                    .header("user-agent", TACK_USER_AGENT);
+    let mut disable_preferred_strict_tools =
+        crate::api::strict_tool_rejections::have_strict_tools_been_rejected(
+            options.session_id.as_deref(),
+        );
+    let (response, has_preferred_strict_tools) = loop {
+        let built = match build_params_with_policy(
+            &model,
+            &context,
+            is_oauth,
+            &options,
+            &compat,
+            retention,
+            disable_preferred_strict_tools,
+        ) {
+            Ok(built) => built,
+            Err(e) => {
+                coalescer.flush_into(&sender, &output);
+                fail!(output, sender, e, false);
             }
-        } else {
-            request = request.header("user-agent", TACK_USER_AGENT);
-        }
-        // Model headers, then per-request headers override.
-        if let Some(headers) = &model.headers {
-            for (k, v) in headers {
+        };
+        let has_preferred_strict_tools = built.has_preferred_strict_tools;
+        let params = built.params;
+        let build_request = || {
+            let mut request = client
+                .post(&url)
+                .header("content-type", "application/json")
+                .header("accept", "application/json")
+                .header("anthropic-version", ANTHROPIC_VERSION);
+            if !betas.is_empty() {
+                request = request.header("anthropic-beta", betas.join(","));
+            }
+            // Auth headers.
+            if let Some(key) = &api_key {
+                if is_oauth {
+                    request = request
+                        .header("authorization", format!("Bearer {key}"))
+                        .header("user-agent", format!("claude-cli/{CLAUDE_CODE_VERSION}"))
+                        .header("x-app", "cli");
+                } else {
+                    request = request
+                        .header("x-api-key", key)
+                        .header("user-agent", TACK_USER_AGENT);
+                }
+            } else {
+                request = request.header("user-agent", TACK_USER_AGENT);
+            }
+            // Model headers, then per-request headers override.
+            if let Some(headers) = &model.headers {
+                for (k, v) in headers {
+                    request = request.header(k, v);
+                }
+            }
+            let is_openrouter =
+                model.provider == "openrouter" || model.base_url.contains("openrouter.ai");
+            if compat
+                .send_session_affinity_headers
+                .unwrap_or(is_openrouter)
+                && retention != CacheRetention::None
+                && let Some(session_id) = &options.session_id
+            {
+                let header = if compat.session_affinity_format.as_deref() == Some("openrouter")
+                    || (compat.session_affinity_format.is_none() && is_openrouter)
+                {
+                    "x-session-id"
+                } else {
+                    "x-session-affinity"
+                };
+                if !crate::provider::has_header(&options.headers, header) {
+                    request = request.header(header, session_id);
+                }
+            }
+            if let Some((name, value)) = crate::provider::opencode_session_header(&model, &options)
+            {
+                request = request.header(name, value);
+            }
+            for (k, v) in &options.headers {
                 request = request.header(k, v);
             }
-        }
-        let is_openrouter =
-            model.provider == "openrouter" || model.base_url.contains("openrouter.ai");
-        if compat
-            .send_session_affinity_headers
-            .unwrap_or(is_openrouter)
-            && retention != CacheRetention::None
-            && let Some(session_id) = &options.session_id
-        {
-            let header = if compat.session_affinity_format.as_deref() == Some("openrouter")
-                || (compat.session_affinity_format.is_none() && is_openrouter)
-            {
-                "x-session-id"
-            } else {
-                "x-session-affinity"
-            };
-            if !crate::provider::has_header(&options.headers, header) {
-                request = request.header(header, session_id);
-            }
-        }
-        if let Some((name, value)) = crate::provider::opencode_session_header(&model, &options) {
-            request = request.header(name, value);
-        }
-        for (k, v) in &options.headers {
-            request = request.header(k, v);
-        }
-        request.body(params.to_string())
-    };
+            request.body(params.to_string())
+        };
 
-    let response = match crate::api::send_with_retry(
-        build_request,
-        &cancel,
-        &params,
-        options.on_http_response.as_ref(),
-    )
-    .await
-    {
-        Ok(r) => r,
-        Err(e) => {
-            let aborted = cancel.is_cancelled() || e.is_aborted();
-            coalescer.flush_into(&sender, &output);
-            fail!(output, sender, format!("Anthropic API error: {e}"), aborted);
+        match crate::api::send_with_retry(
+            build_request,
+            &cancel,
+            &params,
+            options.on_http_response.as_ref(),
+        )
+        .await
+        {
+            Ok(response) => break (response, has_preferred_strict_tools),
+            Err(error) => {
+                let rejection = if cancel.is_cancelled()
+                    || disable_preferred_strict_tools
+                    || !has_preferred_strict_tools
+                {
+                    None
+                } else {
+                    initial_strict_rejection_reason(&error)
+                };
+                if let Some(reason) = rejection {
+                    disable_preferred_strict_tools = true;
+                    crate::api::strict_tool_rejections::mark_strict_tools_rejected(
+                        options.session_id.as_deref(),
+                    );
+                    append_strict_fallback_diagnostic(
+                        &mut output,
+                        reason.as_str(),
+                        Some(error.to_string()),
+                    );
+                    continue;
+                }
+                let aborted = cancel.is_cancelled() || error.is_aborted();
+                coalescer.flush_into(&sender, &output);
+                fail!(
+                    output,
+                    sender,
+                    format!("Anthropic API error: {error}"),
+                    aborted
+                );
+            }
         }
     };
 
@@ -1171,6 +1366,17 @@ async fn run(
             false
         );
     }
+    if output.raw_stop_reason.as_deref() == Some(SCHEMA_ENFORCEMENT_FAILED)
+        && has_preferred_strict_tools
+    {
+        // The response cannot be used. RetryingProvider classifies this stop
+        // reason as retryable; its next attempt starts non-strict for prefer
+        // tools in this session instead of repeating the same failure.
+        crate::api::strict_tool_rejections::mark_strict_tools_rejected(
+            options.session_id.as_deref(),
+        );
+        append_strict_fallback_diagnostic(&mut output, SCHEMA_ENFORCEMENT_FAILED, None);
+    }
     if matches!(output.stop_reason, StopReason::Aborted | StopReason::Error) {
         let message = output
             .error_message
@@ -1196,6 +1402,8 @@ mod tests {
 
     fn model(id: &str) -> Model {
         Model {
+            rank: None,
+            label: None,
             id: id.to_string(),
             name: id.to_string(),
             api: "anthropic-messages".to_string(),
@@ -1418,6 +1626,99 @@ mod tests {
         // Without provider support, strict is not emitted.
         let out = convert_tools(&tools, None, false, &AnthropicCompat::default()).unwrap();
         assert!(out[0].get("strict").is_none());
+    }
+
+    #[test]
+    fn anthropic_unsupported_keywords_fall_back_only_for_prefer() {
+        let make_tool = |strict: &str| ToolDefinition {
+            name: strict.to_string(),
+            description: "d".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "count": { "type": "number", "minimum": 1 }
+                },
+                "required": ["count"]
+            }),
+            defer_loading: false,
+            constrained_sampling: Some(
+                crate::constrained_sampling::ConstrainedSampling::JsonSchema {
+                    strict: Some(strict.to_string()),
+                },
+            ),
+        };
+        let compat = AnthropicCompat {
+            supports_strict_tools: Some(true),
+            ..Default::default()
+        };
+        let preferred = convert_tools(&[make_tool("prefer")], None, false, &compat).unwrap();
+        assert!(preferred[0].get("strict").is_none());
+        assert_eq!(
+            preferred[0]["input_schema"]["properties"]["count"]["minimum"],
+            json!(1)
+        );
+        let error = convert_tools(&[make_tool("require")], None, false, &compat).unwrap_err();
+        assert!(
+            error.contains("requires JSON-schema constrained sampling"),
+            "{error}"
+        );
+        assert!(error.contains("minimum"), "{error}");
+    }
+
+    #[test]
+    fn fallback_disables_prefer_but_never_require() {
+        let make_tool = |strict: &str| ToolDefinition {
+            name: strict.to_string(),
+            description: "d".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": { "value": { "type": "string" } },
+                "required": ["value"]
+            }),
+            defer_loading: false,
+            constrained_sampling: Some(
+                crate::constrained_sampling::ConstrainedSampling::JsonSchema {
+                    strict: Some(strict.to_string()),
+                },
+            ),
+        };
+        let tools = vec![make_tool("prefer"), make_tool("require")];
+        let compat = AnthropicCompat {
+            supports_strict_tools: Some(true),
+            ..Default::default()
+        };
+        let initial = convert_tools_with_policy(&tools, None, false, &compat, false).unwrap();
+        let fallback = convert_tools_with_policy(&tools, None, false, &compat, true).unwrap();
+        assert_eq!(initial[0]["strict"], json!(true));
+        assert_eq!(initial[1]["strict"], json!(true));
+        assert!(fallback[0].get("strict").is_none());
+        assert_eq!(fallback[1], initial[1]);
+    }
+
+    #[test]
+    fn schema_enforcement_failure_is_a_retryable_provider_error() {
+        let (stop, error) = map_stop_reason(SCHEMA_ENFORCEMENT_FAILED, None).unwrap();
+        assert_eq!(stop, StopReason::Error);
+        let error = error.unwrap();
+        assert!(error.contains(SCHEMA_ENFORCEMENT_FAILED));
+        assert!(crate::retry::is_retryable_error_message(&error));
+
+        let body = json!({
+            "type": "error",
+            "error": { "type": "invalid_request_error", "message": "The compiled grammar is too large" }
+        });
+        assert!(
+            initial_strict_rejection_reason(&crate::api::ApiError::Failed(format!(
+                "500 Internal Server Error: {body}"
+            )))
+            .is_none()
+        );
+        assert!(
+            initial_strict_rejection_reason(&crate::api::ApiError::Failed(
+                "The compiled grammar is too large".to_string()
+            ))
+            .is_none()
+        );
     }
 
     #[test]

@@ -122,16 +122,17 @@ pub async fn serve(
     let bridge_state = crate::ext_provider_bridge::ProviderBridgeState::shared();
     let sampling_llm = crate::mcp_sampling::SharedSamplingLlm::default();
     let ext_bridge = ext_bridge::RemoteExtBridge::new();
+    let ext_services = crate::ext_headless::HeadlessExtServices::new_with_remote(
+        "remote",
+        crate::project_trust::is_trusted(&cwd, &agent_dir),
+        bridge_state.clone(),
+        ext_bridge.clone(),
+    );
     let extensions = crate::extension_host::ExtensionManager::load(
         &cwd,
         &agent_dir,
         "remote",
-        crate::ext_headless::HeadlessExtServices::new_with_remote(
-            "remote",
-            crate::project_trust::is_trusted(&cwd, &agent_dir),
-            bridge_state.clone(),
-            ext_bridge.clone(),
-        ),
+        ext_services.clone(),
         settings.extension_lock_required,
         crate::mcp_config::plugin_mcp_callbacks(
             &settings,
@@ -226,6 +227,12 @@ pub async fn serve(
         sampling_llm,
         ext_bridge.clone(),
     );
+    #[cfg(feature = "ext")]
+    ext_services
+        .session_control()
+        .set_appender(Arc::new(host::RemoteSessionEntryAppender::new(
+            host.clone(),
+        )));
     // Widget updates pushed while plugins were loading flush now.
     ext_bridge.attach(&host).await;
     // Idle detached sessions would otherwise accumulate forever.
@@ -375,6 +382,8 @@ pub(crate) mod testutil {
 
     pub fn test_model() -> tack_ai::Model {
         tack_ai::Model {
+            rank: None,
+            label: None,
             id: "mock".into(),
             name: "Mock".into(),
             api: "anthropic-messages".into(),

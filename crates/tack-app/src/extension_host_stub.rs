@@ -216,6 +216,11 @@ impl ExtensionManager {
     /// Fan an event out to subscribed plugins (fire-and-forget).
     pub async fn notify(&self, _event: &str, _payload: Value) {}
 
+    /// Await lifecycle handlers (a no-op because no plugins are loaded).
+    pub async fn notify_sync(&self, event: &str, payload: Value) {
+        self.notify(event, payload).await;
+    }
+
     /// Registered extension slash-command names.
     pub fn command_names(&self) -> Vec<String> {
         Vec::new()

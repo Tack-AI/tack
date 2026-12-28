@@ -2,7 +2,7 @@
   "openrpc": "1.3.2",
   "info": {
     "title": "tack-RPC",
-    "version": "3.2.0",
+    "version": "3.3.0",
     "description": "tack-RPC v3: the host <-> plugin protocol for tack Level-3 plugins. JSON-RPC 2.0 envelopes over NDJSON stdio (process carrier) or WIT component calls (WASM carrier). This document is the single source of truth; Rust types in crates/tack-ext/src/rpc3.rs are generated from it by `cargo run -p xtask -- codegen`. Method naming follows MCP conventions (<namespace>/<verb>); direction is annotated with x-direction. Design: docs/plugin-roadmap.md."
   },
   "servers": [],
@@ -145,6 +145,14 @@
       "description": "Append a custom entry to the current session (requires the sessionControl host capability).",
       "paramStructure": "by-name",
       "params": [{ "name": "params", "required": true, "schema": { "$ref": "#/components/schemas/AppendEntryParams" } }],
+      "result": { "name": "result", "schema": { "type": "null" } },
+      "x-direction": "plugin-to-host"
+    },
+    {
+      "name": "session/appendUsage",
+      "description": "Record model-attributed usage outside the model-visible transcript (requires the sessionControl host capability).",
+      "paramStructure": "by-name",
+      "params": [{ "name": "params", "required": true, "schema": { "$ref": "#/components/schemas/AppendUsageParams" } }],
       "result": { "name": "result", "schema": { "type": "null" } },
       "x-direction": "plugin-to-host"
     },
@@ -696,6 +704,45 @@
           "data": {}
         },
         "required": ["customType"]
+      },
+      "UsageCost": {
+        "description": "Provider-reported or calculated cost breakdown for a usage record.",
+        "type": "object",
+        "properties": {
+          "input": { "type": "number" },
+          "output": { "type": "number" },
+          "cacheRead": { "type": "number" },
+          "cacheWrite": { "type": "number" },
+          "total": { "type": "number" }
+        },
+        "required": ["input", "output", "cacheRead", "cacheWrite", "total"]
+      },
+      "Usage": {
+        "description": "Token and cost accounting in pi's provider-shaped Usage format.",
+        "type": "object",
+        "properties": {
+          "input": { "type": "integer", "format": "uint64" },
+          "output": { "type": "integer", "format": "uint64" },
+          "cacheRead": { "type": "integer", "format": "uint64" },
+          "cacheWrite": { "type": "integer", "format": "uint64" },
+          "cacheWrite1h": { "type": "integer", "format": "uint64" },
+          "reasoning": { "type": "integer", "format": "uint64" },
+          "totalTokens": { "type": "integer", "format": "uint64" },
+          "cost": { "$ref": "#/components/schemas/UsageCost" }
+        },
+        "required": ["input", "output", "cacheRead", "cacheWrite", "totalTokens", "cost"]
+      },
+      "AppendUsageParams": {
+        "description": "session/appendUsage params: record usage that must not become an LLM context or transcript message.",
+        "type": "object",
+        "properties": {
+          "kind": { "type": "string", "description": "Usage source, for example subagent or cache_warm." },
+          "provider": { "type": "string" },
+          "model": { "type": "string" },
+          "usage": { "$ref": "#/components/schemas/Usage" },
+          "note": { "type": "string", "description": "Optional human-readable qualifier." }
+        },
+        "required": ["kind", "provider", "model", "usage"]
       },
       "TokenUsage": {
         "description": "Token accounting snapshot (provider-shaped totals).",

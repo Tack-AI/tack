@@ -31,6 +31,7 @@ WIDGETS_UPDATE = "widgets/update"
 SESSION_GET = "session/get"
 SESSION_SEND_USER_MESSAGE = "session/sendUserMessage"
 SESSION_APPEND_ENTRY = "session/appendEntry"
+SESSION_APPEND_USAGE = "session/appendUsage"
 SNAPSHOT_GET = "snapshot/get"
 CONFIG_GET = "config/get"
 UI_NOTIFY = "ui/notify"
@@ -64,6 +65,15 @@ class AppendEntryParams(TypedDict):
     """session/appendEntry params: append a custom entry to the current session."""
     customType: str
     data: NotRequired[Any]
+
+
+class AppendUsageParams(TypedDict):
+    """session/appendUsage params: record usage that must not become an LLM context or transcript message."""
+    kind: str
+    model: str
+    note: NotRequired[str]
+    provider: str
+    usage: "Usage"
 
 
 class ApprovalDecision(TypedDict):
@@ -453,6 +463,27 @@ class UiSelectParams(TypedDict):
     """ui/select params."""
     options: list[str]
     title: str
+
+
+class Usage(TypedDict):
+    """Token and cost accounting in pi's provider-shaped Usage format."""
+    cacheRead: int
+    cacheWrite: int
+    cacheWrite1h: NotRequired[int]
+    cost: "UsageCost"
+    input: int
+    output: int
+    reasoning: NotRequired[int]
+    totalTokens: int
+
+
+class UsageCost(TypedDict):
+    """Provider-reported or calculated cost breakdown for a usage record."""
+    cacheRead: float
+    cacheWrite: float
+    input: float
+    output: float
+    total: float
 
 
 class Verdict(TypedDict):

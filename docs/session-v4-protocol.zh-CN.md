@@ -96,6 +96,7 @@ entry write 是拍平结构：`{kind:"entry", ...Entry}`。Entry 以 `type`
 |---|---|---|
 | `message` | AgentMessage | 消息载荷（见 §4.1.5） |
 | `terminate` | `true` | 可选；泳道终止标记，仅在 `true` 时出现 |
+| `legacyId` | string | 可选；迁移时的原始 v3 id，用于跨 session 用量去重；原生 v4 entry 不写此字段 |
 
 #### 4.1.2 `compaction`
 

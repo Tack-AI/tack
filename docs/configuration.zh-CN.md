@@ -241,6 +241,7 @@ Compaction 与 branch-summary 请求首先采用当前模型的 `maxTokens` 输�
 | `imageProtocol` | string | 自动探测 | 图片协议：`kitty` \| `iterm2` \| `half-block` |
 | `editorPaddingX` | number (0-3) | `0` | 编辑器左右边距 |
 | `markdown.codeBlockIndent` | string | — | 代码块额外缩进 |
+| `markdown.showLinkUrls` | bool | `false` | 在链接文本后打印目标地址，即使终端已通过 OSC 8 使其可点击；相对/绝对文件链接仅在目标存在时转为 `file://`，不可打开的目标保持普通文本 |
 | `autocompleteMaxVisible` | number (3-20) | — | 补全列表可见条数 |
 | `fullscreenExitOutput` | string | — | 退出全屏时 `"transcript"` 打印会话记录 |
 | `externalEditorCommand` | string | `$EDITOR` | 外部编辑器命令 |
@@ -286,6 +287,11 @@ Compaction 与 branch-summary 请求首先采用当前模型的 `maxTokens` 输�
 
 ### MCP（mcp.json）
 
+若要在编辑器中获得校验与补全，请在顶层设置 `"$schema":
+"https://raw.githubusercontent.com/Tack-AI/tack/main/schemas/mcp.schema.json"`。
+`tack mcp schema` 会打印同一份内嵌 schema，便于本地编辑器配置与自动化。
+schema 描述的是 tack 自己的字段；运行时校验仍是信任边界。
+
 每个 server 条目除 `command`/`args`/`env`（stdio）或 `url`/`headers`（HTTP）外：
 
 | 键 | 说明 |
@@ -309,11 +315,13 @@ Compaction 与 branch-summary 请求首先采用当前模型的 `maxTokens` 输�
 
 `env`、`headers` 的值（以及 `oauth.clientSecret`）支持 `${VAR}` 环境变量插值——与其他 MCP 客户端相同的语法；未设置的变量展开为空并给出警告。
 
-无需会话即可从 shell 管理服务器：`tack mcp list`（连接每个 enabled 服务器并打印状态/工具/错误；条目无效或 enabled 服务器未连上时退出码为 1）、`tack mcp add <name> [--local] [--env K=V]... [--header K=V]... [--url URL [--transport sse] [--bearer-token-env-var VAR]] [-- command args...]`、`tack mcp remove <name> [--local]`、`tack mcp login <name> [--timeout <秒>]`（交互式 OAuth，整个登录默认限时 300 秒）、`tack mcp logout <name>`（删除缓存令牌）。
+无需会话即可从 shell 管理服务器：`tack mcp schema`（打印 JSON Schema）、`tack mcp list`（连接每个 enabled 服务器并打印状态/工具/错误；条目无效或 enabled 服务器未连上时退出码为 1）、`tack mcp add <name> [--local] [--env K=V]... [--header K=V]... [--url URL [--transport sse] [--bearer-token-env-var VAR]] [-- command args...]`、`tack mcp remove <name> [--local]`、`tack mcp login <name> [--timeout <秒>]`（交互式 OAuth，整个登录默认限时 300 秒）、`tack mcp logout <name>`（删除缓存令牌）。
 
 连接韧性：工具调用发现连接已断开时先重连（stdio 子进程重启 / HTTP 重拨）再报错；`tools|resources|prompts/list_changed` 通知会就地刷新缓存的能力列表。服务器声明的工具注解（`readOnlyHint` 等）进入权限系统——声明只读的 MCP 工具像内置读工具一样免提示（与 `destructiveHint` 矛盾时按不安全处理）——并作为证据传给审批链插件。
 
 启动连接同样分层：所有 enabled server 都在后台开始连接，但首个 prompt 只等待配置了 direct 工具的服务器（最多 10 秒）。deferred server 在 `tool_search` 真正需要其能力时才等待；新连接的工具加入实时 deferred pool，重连后会用同一代理恢复。即使 deferred server 仍在连接，系统提示也会列出其名称。TUI、print、RPC、ACP 共用这套行为。
+如果模型在激活前直接调用一个已知的 deferred 工具，工具结果会明确提示先用
+`tool_search` 激活；真正未知的工具仍返回 `Tool <name> not found`。
 
 settings.json 另有 `mcpDeferThreshold`（number，默认 0=关闭）：工具总数超阈值时 MCP 工具延迟加载，agent 通过 `tool_search` 按需激活（见 features 文档）。只要任一服务器配置了 `exposure`，该兜底规则即失效，以保证按服务器配置的行为可预期。
 
@@ -381,7 +389,7 @@ settings.json 的另外两个 MCP 开关：
 |---|---|
 | `tack acp` | ACP server（Zed 等编辑器） |
 | `tack rpc` | JSONL RPC（stdin 命令 / stdout 事件） |
-| `tack mcp list` / `tack mcp add` / `tack mcp remove` / `tack mcp login` / `tack mcp logout` | 无会话的 MCP 服务器管理（见上文 MCP（mcp.json）） |
+| `tack mcp schema` / `tack mcp list` / `tack mcp add` / `tack mcp remove` / `tack mcp login` / `tack mcp logout` | MCP JSON Schema 与无会话的服务器管理（见上文 MCP（mcp.json）） |
 | `tack mcp-serve` | MCP server（把 agent 暴露给其他 MCP 客户端） |
 | `tack serve` | 远程会话宿主（CBOR；`--listen`、`--auth-token`/`--auth-token-file`、`--tls`/`--tls-cert`/`--tls-key`、`--allow-no-auth`）。`--tls` 对 `tcp:` 与 `ws:` 监听都生效（后者即 wss）。`--allow-no-auth` 允许非 loopback 监听不带 token 启动（危险：能连到端口的人即可在你机器上执行命令；loopback/unix 监听不需要） |
 | `tack client` | 连接 serve（`--addr`、`--auth-token`、`--tls`/`--tls-ca`/`--tls-insecure`；`--addr ws:`/`wss:` 走 WebSocket，`wss:` 隐含 `--tls`） |

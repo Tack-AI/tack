@@ -254,6 +254,8 @@ mod tests {
 
     fn test_message() -> tack_ai::AssistantMessage {
         tack_ai::AssistantMessage::pending(&tack_ai::Model {
+            rank: None,
+            label: None,
             provider: "anthropic".into(),
             id: "k3".into(),
             name: "k3".into(),

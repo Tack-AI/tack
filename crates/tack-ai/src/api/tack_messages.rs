@@ -500,6 +500,17 @@ async fn run(
     let cancel: CancellationToken = options.cancel.clone();
     let mut output = AssistantMessage::pending(&model);
 
+    // Fallible OAuth validation is carried through the legacy ResolvedAuth
+    // shape. Consume it before the no-key branch and, critically, before
+    // Radius `/v1/config` discovery can send a bearer to another gateway.
+    if let Some(message) = options
+        .headers
+        .get(crate::oauth::OAUTH_REQUEST_ERROR_HEADER)
+        .cloned()
+    {
+        fail!(output, sender, message, false);
+    }
+
     let Some(api_key) = options.api_key.clone() else {
         fail!(
             output,
@@ -552,7 +563,9 @@ async fn run(
             }
         }
         for (k, v) in &options.headers {
-            request = request.header(k, v);
+            if k != crate::oauth::OAUTH_REQUEST_ERROR_HEADER {
+                request = request.header(k, v);
+            }
         }
         request.body(payload.to_string())
     };
@@ -644,6 +657,8 @@ mod tests {
 
     fn test_model() -> Model {
         Model {
+            rank: None,
+            label: None,
             id: "m".into(),
             name: "m".into(),
             api: "tack-messages".into(),

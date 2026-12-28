@@ -118,6 +118,8 @@ async fn serve_frames(body: Vec<u8>) -> (String, tokio::sync::oneshot::Receiver<
 
 fn make_model(base_url: &str) -> Model {
     Model {
+        rank: None,
+        label: None,
         id: "us.anthropic.claude-sonnet-4-5".to_string(),
         name: "Claude".to_string(),
         api: "bedrock-converse-stream".to_string(),

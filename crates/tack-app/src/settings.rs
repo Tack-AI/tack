@@ -169,6 +169,9 @@ pub struct Settings {
     pub editor_padding_x: u16,
     /// Literal indent before code blocks (TS markdown.codeBlockIndent).
     pub code_block_indent: Option<String>,
+    /// Print Markdown link targets next to clickable links (default false;
+    /// TS markdown.showLinkUrls).
+    pub show_link_urls: bool,
     pub autocomplete_max_visible: Option<u16>,
     // --- Terminal ---
     pub clear_on_shrink: bool,
@@ -325,6 +328,7 @@ impl Default for Settings {
             image_width_cells: None,
             editor_padding_x: 0,
             code_block_indent: None,
+            show_link_urls: false,
             autocomplete_max_visible: None,
             clear_on_shrink: false,
             fullscreen_exit_output: None,
@@ -989,6 +993,11 @@ impl Settings {
                 .and_then(|m| m.get("codeBlockIndent"))
                 .and_then(|v| v.as_str())
                 .map(str::to_string),
+            show_link_urls: raw
+                .get("markdown")
+                .and_then(|m| m.get("showLinkUrls"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
             autocomplete_max_visible: raw
                 .get("autocompleteMaxVisible")
                 .and_then(|v| v.as_u64())
@@ -1355,10 +1364,18 @@ impl Settings {
         if !content.is_object() {
             content = serde_json::Value::Object(serde_json::Map::new());
         }
-        content
-            .as_object_mut()
-            .expect("settings object")
-            .insert(key.to_string(), value);
+        let mut current = content.as_object_mut().expect("settings object");
+        let parts: Vec<&str> = key.split('.').collect();
+        for part in &parts[..parts.len() - 1] {
+            let nested = current
+                .entry((*part).to_string())
+                .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+            if !nested.is_object() {
+                *nested = serde_json::Value::Object(serde_json::Map::new());
+            }
+            current = nested.as_object_mut().expect("nested settings object");
+        }
+        current.insert(parts[parts.len() - 1].to_string(), value);
         crate::atomic_write::atomic_write(&path, &serde_json::to_string_pretty(&content)?)
     }
 }
@@ -1733,6 +1750,29 @@ mod tests {
     }
 
     #[test]
+    fn markdown_show_link_urls_defaults_off_and_parses_boolean() {
+        assert!(!Settings::from_raw(serde_json::json!({})).show_link_urls);
+        assert!(
+            Settings::from_raw(serde_json::json!({
+                "markdown": { "showLinkUrls": true }
+            }))
+            .show_link_urls
+        );
+        assert!(
+            !Settings::from_raw(serde_json::json!({
+                "markdown": { "showLinkUrls": false }
+            }))
+            .show_link_urls
+        );
+        assert!(
+            !Settings::from_raw(serde_json::json!({
+                "markdown": { "showLinkUrls": "yes" }
+            }))
+            .show_link_urls
+        );
+    }
+
+    #[test]
     fn update_check_and_notifications_default_on() {
         let settings = Settings::from_raw(serde_json::json!({}));
         assert!(settings.update_check, "updateCheck defaults to true");
@@ -1874,6 +1914,26 @@ mod tests {
         )
         .unwrap();
         assert_eq!(written.get("theme").and_then(|v| v.as_str()), Some("dark"));
+    }
+
+    #[test]
+    fn save_global_writes_nested_keys_without_replacing_siblings() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("settings.json"),
+            r#"{"markdown":{"codeBlockIndent":"  "},"theme":"light"}"#,
+        )
+        .unwrap();
+        Settings::save_global(tmp.path(), "markdown.showLinkUrls", serde_json::json!(true))
+            .unwrap();
+        let written: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(tmp.path().join("settings.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(written["markdown"]["showLinkUrls"], true);
+        assert_eq!(written["markdown"]["codeBlockIndent"], "  ");
+        assert_eq!(written["theme"], "light");
+        assert!(written.get("markdown.showLinkUrls").is_none());
     }
 
     #[test]

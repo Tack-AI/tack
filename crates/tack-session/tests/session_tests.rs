@@ -135,6 +135,8 @@ fn make_message_entry(id: &str, parent: Option<&str>, text: &str) -> SessionEntr
 
 fn make_assistant_entry(id: &str, parent: &str, text: &str) -> SessionEntry {
     let mut assistant = tack_ai::AssistantMessage::pending(&tack_ai::Model {
+        rank: None,
+        label: None,
         id: "m".into(),
         name: "m".into(),
         api: "anthropic-messages".into(),
@@ -372,6 +374,8 @@ fn session_totals_aggregate_usage() {
     let mut manager = SessionManager::in_memory(dir.path());
     manager.append_message(AgentMessage::user("q")).unwrap();
     let mut assistant = tack_ai::AssistantMessage::pending(&tack_ai::Model {
+        rank: None,
+        label: None,
         id: "m".into(),
         name: "m".into(),
         api: "anthropic-messages".into(),
@@ -394,10 +398,34 @@ fn session_totals_aggregate_usage() {
     manager
         .append_message(AgentMessage::Assistant(assistant))
         .unwrap();
+    let context_messages = manager.build_session_context().messages.len();
+    let mut delegated = tack_ai::Usage::zero();
+    delegated.input = 7;
+    delegated.output = 3;
+    delegated.cache_read = 2;
+    delegated.cache_write = 1;
+    delegated.cache_write_1h = Some(1);
+    delegated.reasoning = Some(4);
+    delegated.total_tokens = 13;
+    delegated.cost.total = 0.125;
+    manager
+        .append_usage("subagent", "openai", "child-model", delegated, None)
+        .unwrap();
 
     let totals = manager.session_totals();
-    assert_eq!(totals.input, 100);
-    assert_eq!(totals.total_tokens, 150);
+    assert_eq!(totals.input, 107);
+    assert_eq!(totals.output, 53);
+    assert_eq!(totals.cache_read, 2);
+    assert_eq!(totals.cache_write, 1);
+    assert_eq!(totals.cache_write_1h, Some(1));
+    assert_eq!(totals.reasoning, Some(4));
+    assert_eq!(totals.total_tokens, 163);
+    assert_eq!(totals.cost.total, 0.125);
+    assert_eq!(
+        manager.build_session_context().messages.len(),
+        context_messages,
+        "usage accounting must never enter the model-visible context"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -625,6 +653,8 @@ fn repair_dangling_tool_calls_appends_missing_results() {
     let mut manager = SessionManager::create(&cwd, Some(session_dir.clone())).unwrap();
     manager.append_message(AgentMessage::user("go")).unwrap();
     let mut assistant = tack_ai::AssistantMessage::pending(&tack_ai::Model {
+        rank: None,
+        label: None,
         id: "m".into(),
         name: "m".into(),
         api: "a".into(),

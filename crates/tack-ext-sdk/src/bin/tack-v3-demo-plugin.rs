@@ -302,13 +302,42 @@ async fn main() -> std::io::Result<()> {
         })
         .events(&["agentStart", "sessionStart"], |params, cx| async move {
             if params.event == "sessionStart" {
-                if std::env::var_os("TACK_DEMO_SESSION_MARKERS").is_some()
-                    && let Err(error) = cx
-                        .host()
+                if std::env::var_os("TACK_DEMO_SESSION_MARKERS").is_some() {
+                    let host = cx.host();
+                    if let Err(error) = host
                         .append_entry("start-marker", Some(params.payload["reason"].clone()))
                         .await
-                {
-                    eprintln!("demo session marker append failed: {error}");
+                    {
+                        eprintln!("demo session marker append failed: {error}");
+                    }
+                    if std::env::var_os("TACK_DEMO_SESSION_USAGE").is_some()
+                        && let Err(error) = host
+                            .append_usage(tack_ext_sdk::AppendUsageParams {
+                                kind: "subagent".to_string(),
+                                provider: "demo-provider".to_string(),
+                                model: "demo-child".to_string(),
+                                usage: tack_ext_sdk::Usage {
+                                    input: 1,
+                                    output: 2,
+                                    cache_read: 0,
+                                    cache_write: 0,
+                                    cache_write1h: None,
+                                    reasoning: None,
+                                    total_tokens: 3,
+                                    cost: tack_ext_sdk::UsageCost {
+                                        input: 0.01,
+                                        output: 0.02,
+                                        cache_read: 0.0,
+                                        cache_write: 0.0,
+                                        total: 0.03,
+                                    },
+                                },
+                                note: Some("startup child".to_string()),
+                            })
+                            .await
+                    {
+                        eprintln!("demo session usage append failed: {error}");
+                    }
                 }
                 return;
             }

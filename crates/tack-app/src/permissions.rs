@@ -533,6 +533,8 @@ mod tests {
         impl AgentHooks for AllowAll {}
 
         let model = tack_ai::Model {
+            rank: None,
+            label: None,
             id: "mock".into(),
             name: "Mock".into(),
             api: "mock".into(),

@@ -80,6 +80,7 @@ const SETTINGS_ITEMS: &[(&str, &str)] = &[
     ("blockImages", "settings.desc.blockImages"),
     ("showImages", "settings.desc.showImages"),
     ("showCacheMissNotices", "settings.desc.showCacheMissNotices"),
+    ("markdown.showLinkUrls", "settings.desc.showLinkUrls"),
     ("cacheRetention", "settings.desc.cacheRetention"),
     ("clearOnShrink", "settings.desc.clearOnShrink"),
     ("mermaid", "settings.desc.mermaid"),
@@ -405,6 +406,8 @@ impl TuiApp {
 /// Build an AssistantMessage that just displays a notice (markdown).
 fn assistant_notice(text: &str) -> tack_ai::AssistantMessage {
     let model = tack_ai::Model {
+        rank: None,
+        label: None,
         id: String::new(),
         name: String::new(),
         api: String::new(),

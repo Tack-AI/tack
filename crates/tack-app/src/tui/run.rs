@@ -18,6 +18,39 @@ pub(crate) enum QuitGraceDecision {
 /// How long the graceful quit waits for the cancelled run to settle.
 const QUIT_GRACE_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
 
+struct TuiSubagentUsageRecorder {
+    session_id: String,
+    events: AppEventTx,
+}
+
+#[async_trait::async_trait]
+impl crate::subagent_tool::SubagentUsageRecorder for TuiSubagentUsageRecorder {
+    async fn record_subagent_usage(
+        &self,
+        provider: &str,
+        model: &str,
+        usage: tack_ai::Usage,
+        note: Option<String>,
+        attribution: Option<tack_session::UsageAttribution>,
+    ) -> Result<(), String> {
+        let (respond, result) = tokio::sync::oneshot::channel();
+        self.events
+            .send(AppEvent::RecordSubagentUsage {
+                session_id: self.session_id.clone(),
+                provider: provider.to_string(),
+                model: model.to_string(),
+                usage,
+                note,
+                attribution,
+                respond,
+            })
+            .map_err(|_| "TUI session is shutting down".to_string())?;
+        result
+            .await
+            .map_err(|_| "TUI dropped the subagent usage request".to_string())?
+    }
+}
+
 /// Decide what a loop iteration should do about quit state.
 pub(crate) fn quit_grace_decision(
     should_quit: bool,
@@ -68,6 +101,7 @@ impl TuiApp {
         let _guard = tack_tui::terminal::TerminalGuard::enter(self.fullscreen, self.fullscreen)?;
         let mut events = tack_tui::terminal::TerminalEvents::new();
         let mut tick = tokio::time::interval(Duration::from_millis(100));
+        let mut frame_tick = tokio::time::interval(Duration::from_millis(16));
         // Frame output goes through the writer thread: a slow terminal
         // (Termux with a large transcript) then lags OUTPUT instead of
         // blocking the loop that reads INPUT (see FrameWriter docs).
@@ -90,6 +124,8 @@ impl TuiApp {
         // Rendering is dirty-gated: an unconditional redraw would yank the
         // terminal viewport back to the bottom, breaking scrollback browsing.
         let mut dirty = false;
+        let mut content_dirty = false;
+        let mut view_dirty = false;
         // Shared todo board: background subagents update the same state while
         // the parent may be idle, so the tick below repaints on changes.
         let mut last_todo_fp = todo_fingerprint(&*self.todo_state.lock().await);
@@ -112,6 +148,7 @@ impl TuiApp {
                         token.cancel();
                     }
                     dirty = true;
+                    view_dirty = true;
                 }
                 input = events.next() => {
                     match input {
@@ -140,6 +177,7 @@ impl TuiApp {
                             }
                             self.pop_pending_permission();
                             dirty = true;
+                            view_dirty = true;
                         }
                         None => break,
                     }
@@ -196,6 +234,7 @@ impl TuiApp {
                     }
                     tracing::debug!(target: "tack_tui::perf", drained, "event batch");
                     dirty = true;
+                    content_dirty = true;
                 }
                 Some(query) = permission_rx.recv() => {
                     // A dialog is already open: queue the query instead of
@@ -207,18 +246,22 @@ impl TuiApp {
                         self.present_permission_query(query);
                     }
                     dirty = true;
+                    view_dirty = true;
                 }
                 Some((summary, tokens_before)) = compaction_rx.recv() => {
                     self.handle_app_event(AppEvent::CompactionSummary(summary, tokens_before)).await;
                     dirty = true;
+                    view_dirty = true;
                 }
                 Some(message) = budget_rx.recv() => {
                     self.notice(message, chat::NoticeKind::Warning);
                     dirty = true;
+                    view_dirty = true;
                 }
                 Some(note) = bg_notify_rx.recv() => {
                     self.handle_bg_notification(note).await;
                     dirty = true;
+                    view_dirty = true;
                 }
                 Some(event) = provider_event_rx.recv() => {
                     // Provider event (rate limit / warning / info — native
@@ -236,7 +279,9 @@ impl TuiApp {
                     );
                     self.notice(event.message, kind);
                     dirty = true;
+                    view_dirty = true;
                 }
+                _ = frame_tick.tick() => {}
                 _ = tick.tick() => {
                     // The spinner needs periodic redraws while a run is
                     // active; the /tasks panel polls live task state (and
@@ -244,11 +289,13 @@ impl TuiApp {
                     if let Some(status) = &mut self.status {
                         status.tick();
                         dirty = true;
+                        view_dirty = true;
                     }
                     if let Some(dialog) = &mut self.dialog
                         && dialog.tick()
                     {
                         dirty = true;
+                        view_dirty = true;
                     }
                     // A background subagent can claim/complete items on the
                     // shared todo board while the parent is idle; without
@@ -261,6 +308,7 @@ impl TuiApp {
                         if fingerprint != last_todo_fp {
                             last_todo_fp = fingerprint;
                             dirty = true;
+                            view_dirty = true;
                         }
                     }
                     // Cron: check every ~2s; fire due jobs into the session.
@@ -271,6 +319,7 @@ impl TuiApp {
                         let due = self.cron.take_due();
                         if !due.is_empty() {
                             dirty = true;
+                            view_dirty = true;
                         }
                         for job in due {
                             let prompt = format!("[scheduled task {} — {}]\n{}", job.id, job.schedule, job.prompt);
@@ -315,18 +364,35 @@ impl TuiApp {
                 QuitGraceDecision::Wait => {}
             }
             if dirty {
-                let render_start = Instant::now();
-                self.render(&mut out)?;
-                // Perf probe (observability.level=debug): slow frames here
-                // point at terminal write blocking / render cost; fast
-                // frames + big gaps between tack_agent_core::stream flushes
-                // point at provider/proxy buffering.
-                tracing::debug!(
-                    target: "tack_tui::perf",
-                    took_ms = render_start.elapsed().as_millis() as u64,
-                    "frame"
-                );
-                dirty = false;
+                let now = Instant::now();
+                let should_render = if view_dirty {
+                    self.frame_pacer.view_due(now)
+                } else {
+                    self.frame_pacer.content_due(now)
+                };
+                if should_render {
+                    let render_start = Instant::now();
+                    self.render(&mut out)?;
+                    let elapsed = render_start.elapsed();
+                    // Perf probe (observability.level=debug): slow frames here
+                    // point at terminal write blocking / render cost; fast
+                    // frames + big gaps between tack_agent_core::stream flushes
+                    // point at provider/proxy buffering.
+                    tracing::debug!(
+                        target: "tack_tui::perf",
+                        took_ms = elapsed.as_millis() as u64,
+                        content = content_dirty && !view_dirty,
+                        "frame"
+                    );
+                    if view_dirty {
+                        self.frame_pacer.record_view(render_start);
+                    } else {
+                        self.frame_pacer.record_content(render_start, elapsed);
+                    }
+                    dirty = false;
+                    content_dirty = false;
+                    view_dirty = false;
+                }
             }
         }
         self.background_tasks.cancel_all();
@@ -769,6 +835,17 @@ impl TuiApp {
         self.streaming = None;
         self.stream_rev += 1;
 
+        // Park the real session before constructing tools: subagents (including
+        // detached children) record into this same parent manager while the
+        // agent loop owns it.
+        let state_session = Arc::new(Mutex::new(std::mem::replace(
+            &mut self.state.session,
+            SessionManager::in_memory(&self.cwd),
+        )));
+        self.run_session = Some(state_session.clone());
+        let existing = state_session.lock().await.build_session_context().messages;
+        let session_id = state_session.lock().await.session_id().to_string();
+
         // Tools + MCP (mcp.json only; ACP session servers don't exist here).
         let services = tack_tools::default_services(self.cwd.clone())
             .with_background(self.background_tasks.clone())
@@ -844,6 +921,10 @@ impl TuiApp {
             )
             .with_shared_limits(subagent_limits)
             .with_background(self.background_tasks.clone())
+            .with_usage_recorder(Arc::new(TuiSubagentUsageRecorder {
+                session_id: session_id.clone(),
+                events: self.event_tx.clone(),
+            }))
             .with_agent_dir(self.agent_dir.clone())
             .with_todo_state(self.todo_state.clone())
             // Plugin inheritance (subagents.inheritPlugins): hook bridges
@@ -885,18 +966,6 @@ impl TuiApp {
         // Plan mode: the exit_plan_mode tool + plan-mode prompt section
         // (both assembled in the run task, after the MCP tools join).
         let in_plan_mode = *lock_recover(&self.mode) == PermissionMode::Plan;
-
-        let state_session = Arc::new(Mutex::new(std::mem::replace(
-            &mut self.state.session,
-            // Placeholder while moving into the Arc; restored on completion.
-            SessionManager::in_memory(&self.cwd),
-        )));
-        // `/session` (and any other command needing the real session) reads
-        // the parked session through this handle while the placeholder sits
-        // in `state.session`.
-        self.run_session = Some(state_session.clone());
-        let existing = state_session.lock().await.build_session_context().messages;
-        let session_id = state_session.lock().await.session_id().to_string();
 
         // Footer stats base for the run: totals so far + the context estimate
         // of what is being sent. The streaming message's usage is added on
@@ -1165,6 +1234,7 @@ impl TuiApp {
                     &agent_dir,
                     &settings,
                     custom_system_prompt.as_deref(),
+                    Some(&model),
                     &selected,
                     &flags,
                 );
@@ -1215,6 +1285,10 @@ impl TuiApp {
                     session_id: Some(session_id),
                     cache_retention: settings.cache_retention_mode(),
                     fallback_models,
+                    missing_tool_error: crate::cli_flags::deferred_tool_missing_error(
+                        &tool_pool,
+                        &dynamic_tool_pool,
+                    ),
                     tool_pool,
                     dynamic_tool_pool,
                     retry_cancel: None,
@@ -1267,6 +1341,24 @@ impl TuiApp {
         s.cache_write += self.mcp_sampling_stats.cache_write;
         s.cost += self.mcp_sampling_stats.cost;
         s
+    }
+
+    /// Fold externally-recorded usage into the live footer. Unlike MCP
+    /// sampling there is no side accumulator: the parent session ledger is
+    /// authoritative as soon as it is unparked.
+    pub(crate) fn handle_external_usage_recorded(&mut self, usage: &tack_ai::Usage) {
+        let fold = |s: &mut footer::FooterStats| {
+            s.input += usage.input;
+            s.output += usage.output;
+            s.cache_read += usage.cache_read;
+            s.cache_write += usage.cache_write;
+            s.cost += usage.cost.total;
+        };
+        fold(&mut self.last_stats);
+        if let Some(base) = &mut self.run_stats_base {
+            fold(base);
+        }
+        self.stats_key = None;
     }
 
     /// Fold one finished MCP sampling call into the live stats + audit log.

@@ -30,7 +30,9 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::Hasher;
 
 use tack_tui::Line;
-use tack_tui::components::markdown::{MarkdownTheme, MermaidHook, render_markdown_with};
+use tack_tui::components::markdown::{
+    MarkdownOptions, MarkdownTheme, MermaidHook, render_markdown_with_options,
+};
 
 /// Sentinel paragraph text: a single private-use char (never wraps at
 /// width >= 1, never produced by markdown source).
@@ -195,6 +197,7 @@ pub(crate) fn stable_boundary(text: &str) -> usize {
 #[derive(Debug)]
 struct PrefixRender {
     width: usize,
+    options_key: u64,
     /// Byte length of the stable prefix within the block's text.
     len: usize,
     hash: u64,
@@ -210,6 +213,7 @@ struct PrefixRender {
 #[derive(Default, Debug)]
 pub struct StreamMarkdownCache {
     blocks: HashMap<usize, PrefixRender>,
+    options_key: Option<u64>,
     /// (full prefix renders, exact cache hits, incremental extensions) —
     /// test instrumentation.
     #[cfg(test)]
@@ -223,6 +227,12 @@ impl StreamMarkdownCache {
 
     pub fn clear(&mut self) {
         self.blocks.clear();
+        self.options_key = None;
+    }
+
+    /// Options used by the current cached stream, if any markdown was drawn.
+    pub fn options_key(&self) -> Option<u64> {
+        self.options_key
     }
 
     /// Render one markdown block, reusing the cached stable prefix when the
@@ -233,8 +243,31 @@ impl StreamMarkdownCache {
         text: &str,
         width: usize,
         theme: &MarkdownTheme,
+        mermaid: Option<MermaidHook<'_>>,
+    ) -> Vec<Line> {
+        self.render_with_options(
+            block,
+            text,
+            width,
+            theme,
+            MarkdownOptions::default(),
+            mermaid,
+        )
+    }
+
+    /// Variant whose cache also distinguishes cwd, hyperlink capability and
+    /// markdown.showLinkUrls.
+    pub fn render_with_options(
+        &mut self,
+        block: usize,
+        text: &str,
+        width: usize,
+        theme: &MarkdownTheme,
+        markdown_options: MarkdownOptions<'_>,
         mut mermaid: Option<MermaidHook<'_>>,
     ) -> Vec<Line> {
+        let options_key = markdown_options.cache_key();
+        self.options_key = Some(options_key);
         let boundary = if has_segmentation_hazard(text) {
             0
         } else {
@@ -245,7 +278,7 @@ impl StreamMarkdownCache {
             // drop any cached prefix — a hazard may already have
             // invalidated it.
             self.blocks.remove(&block);
-            return render_markdown_with(text, width, theme, mermaid);
+            return render_markdown_with_options(text, width, theme, markdown_options, mermaid);
         }
         let hash = fingerprint(&text[..boundary]);
         // Route the hook through a local shim: MermaidHook<'a> =
@@ -266,6 +299,7 @@ impl StreamMarkdownCache {
             segment: &str,
             width: usize,
             theme: &MarkdownTheme,
+            markdown_options: MarkdownOptions<'_>,
             shim: &mut dyn FnMut(&str, usize) -> Option<Vec<Line>>,
         ) -> Option<Vec<Line>> {
             let segment = segment.trim_end_matches('\n');
@@ -274,7 +308,8 @@ impl StreamMarkdownCache {
             src.push_str("\n\n");
             src.push_str(SENTINEL);
             src.push('\n');
-            let mut lines = render_markdown_with(&src, width, theme, Some(shim));
+            let mut lines =
+                render_markdown_with_options(&src, width, theme, markdown_options, Some(shim));
             if lines.last().is_none_or(|l| l.text() != SENTINEL) {
                 return None;
             }
@@ -287,9 +322,21 @@ impl StreamMarkdownCache {
         // exactness (rare; the cache stays valid for later passes).
         macro_rules! extend_or_full {
             ($out:expr) => {{
-                let tail = render_markdown_with(&text[boundary..], width, theme, Some(&mut shim));
+                let tail = render_markdown_with_options(
+                    &text[boundary..],
+                    width,
+                    theme,
+                    markdown_options,
+                    Some(&mut shim),
+                );
                 if tail.is_empty() {
-                    return render_markdown_with(text, width, theme, Some(&mut shim));
+                    return render_markdown_with_options(
+                        text,
+                        width,
+                        theme,
+                        markdown_options,
+                        Some(&mut shim),
+                    );
                 }
                 $out.extend(tail);
                 $out
@@ -298,6 +345,7 @@ impl StreamMarkdownCache {
         // Exact hit: same split point, same prefix content, same width.
         if let Some(p) = self.blocks.get(&block)
             && p.width == width
+            && p.options_key == options_key
             && p.len == boundary
             && p.hash == hash
         {
@@ -313,10 +361,16 @@ impl StreamMarkdownCache {
         // overall instead of re-rendering the whole prefix per paragraph.
         if let Some(p) = self.blocks.get_mut(&block)
             && p.width == width
+            && p.options_key == options_key
             && p.len < boundary
             && fingerprint(&text[..p.len]) == p.hash
-            && let Some(segment_lines) =
-                render_sealed(&text[p.len..boundary], width, theme, &mut shim)
+            && let Some(segment_lines) = render_sealed(
+                &text[p.len..boundary],
+                width,
+                theme,
+                markdown_options,
+                &mut shim,
+            )
         {
             #[cfg(test)]
             {
@@ -332,17 +386,26 @@ impl StreamMarkdownCache {
         {
             self.stats.0 += 1;
         }
-        let Some(lines) = render_sealed(&text[..boundary], width, theme, &mut shim) else {
+        let Some(lines) =
+            render_sealed(&text[..boundary], width, theme, markdown_options, &mut shim)
+        else {
             // Sentinel absorbed into surrounding content (should not
             // happen) — fall back to a safe full render.
             self.blocks.remove(&block);
-            return render_markdown_with(text, width, theme, Some(&mut shim));
+            return render_markdown_with_options(
+                text,
+                width,
+                theme,
+                markdown_options,
+                Some(&mut shim),
+            );
         };
         let mut out = lines.clone();
         self.blocks.insert(
             block,
             PrefixRender {
                 width,
+                options_key,
                 len: boundary,
                 hash,
                 lines,
@@ -358,7 +421,11 @@ mod tests {
     use super::*;
 
     fn render_full(text: &str) -> Vec<String> {
-        render_markdown_with(text, 80, &MarkdownTheme::dark(), None)
+        render_full_with_options(text, MarkdownOptions::default())
+    }
+
+    fn render_full_with_options(text: &str, markdown_options: MarkdownOptions<'_>) -> Vec<String> {
+        render_markdown_with_options(text, 80, &MarkdownTheme::dark(), markdown_options, None)
             .iter()
             .map(Line::text)
             .collect()
@@ -495,19 +562,73 @@ mod tests {
     #[test]
     fn late_reference_definition_renders_as_link() {
         let mut cache = StreamMarkdownCache::new();
+        let options = MarkdownOptions {
+            hyperlinks: false,
+            ..MarkdownOptions::default()
+        };
         let before = "See [the docs] now.\n";
         let after = "See [the docs] now.\n\n[the docs]: https://example.com\n";
-        let _ = cache.render(0, before, 80, &MarkdownTheme::dark(), None);
-        let got: Vec<String> = cache
-            .render(0, after, 80, &MarkdownTheme::dark(), None)
-            .iter()
-            .map(Line::text)
-            .collect();
-        let expected = render_full(after);
+        let _ = cache.render_with_options(0, before, 80, &MarkdownTheme::dark(), options, None);
+        let got = cache.render_with_options(0, after, 80, &MarkdownTheme::dark(), options, None);
+        let got: Vec<String> = got.iter().map(Line::text).collect();
+        let expected = render_full_with_options(after, options);
         assert_eq!(got, expected);
         assert!(
             expected.iter().any(|t| t.contains("https://example.com")),
             "link URL should appear: {expected:?}"
+        );
+    }
+
+    #[test]
+    fn stream_cache_rejects_stale_link_options() {
+        let mut cache = StreamMarkdownCache::new();
+        let text = "[Pi](https://pi.dev/)\n\nTail";
+        let options = MarkdownOptions {
+            hyperlinks: true,
+            show_link_urls: false,
+            ..MarkdownOptions::default()
+        };
+        let first = cache.render_with_options(0, text, 80, &MarkdownTheme::dark(), options, None);
+        assert!(!first.iter().any(|line| line.text().contains("(https://")));
+
+        let second = cache.render_with_options(
+            0,
+            text,
+            80,
+            &MarkdownTheme::dark(),
+            MarkdownOptions {
+                show_link_urls: true,
+                ..options
+            },
+            None,
+        );
+        assert!(
+            second
+                .iter()
+                .any(|line| line.text().contains("(https://pi.dev/)"))
+        );
+
+        let third = cache.render_with_options(
+            0,
+            text,
+            80,
+            &MarkdownTheme::dark(),
+            MarkdownOptions {
+                hyperlinks: false,
+                ..options
+            },
+            None,
+        );
+        assert!(
+            third
+                .iter()
+                .any(|line| line.text().contains("(https://pi.dev/)"))
+        );
+        assert!(
+            third
+                .iter()
+                .flat_map(|line| &line.spans)
+                .all(|span| !span.zero_width)
         );
     }
 

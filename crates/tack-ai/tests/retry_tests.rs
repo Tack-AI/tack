@@ -9,6 +9,8 @@ use tack_ai::*;
 
 fn error_message(text: &str) -> AssistantMessage {
     let mut m = AssistantMessage::pending(&Model {
+        rank: None,
+        label: None,
         id: "m".into(),
         name: "m".into(),
         api: "anthropic-messages".into(),
@@ -147,6 +149,8 @@ async fn retrying_provider_recovers() {
         on_retry_scheduled: None,
     };
     let model = Model {
+        rank: None,
+        label: None,
         id: "m".into(),
         name: "m".into(),
         api: "x".into(),
@@ -185,6 +189,8 @@ async fn retrying_provider_recovers_from_midstream_transport_error() {
         on_retry_scheduled: None,
     };
     let model = Model {
+        rank: None,
+        label: None,
         id: "m".into(),
         name: "m".into(),
         api: "x".into(),
@@ -223,6 +229,8 @@ async fn retrying_provider_gives_up_on_quota() {
         on_retry_scheduled: None,
     };
     let model = Model {
+        rank: None,
+        label: None,
         id: "m".into(),
         name: "m".into(),
         api: "x".into(),
@@ -261,6 +269,8 @@ async fn retrying_provider_exhausts_budget() {
         on_retry_scheduled: None,
     };
     let model = Model {
+        rank: None,
+        label: None,
         id: "m".into(),
         name: "m".into(),
         api: "x".into(),
@@ -310,6 +320,8 @@ async fn retry_cancel_ends_backoff_with_last_error() {
         on_retry_scheduled: None,
     };
     let model = Model {
+        rank: None,
+        label: None,
         id: "m".into(),
         name: "m".into(),
         api: "x".into(),
@@ -404,6 +416,8 @@ impl Provider for SilentProvider {
 
 fn silent_model() -> Model {
     Model {
+        rank: None,
+        label: None,
         id: "m".into(),
         name: "m".into(),
         api: "x".into(),

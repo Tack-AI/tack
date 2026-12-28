@@ -28,9 +28,23 @@ pub struct PrintOptions {
     pub flags: crate::cli_flags::CliFlags,
 }
 
+#[derive(Clone)]
 struct PrintSessionEntryAppender {
     session: Arc<Mutex<SessionManager>>,
     json: bool,
+}
+
+impl PrintSessionEntryAppender {
+    fn emit_entry(&self, entry: tack_session::SessionEntry) -> Result<(), String> {
+        if self.json {
+            let entry = serde_json::to_value(entry).map_err(|e| e.to_string())?;
+            crate::cli_output::print_out(&format!(
+                "{}\n",
+                serde_json::json!({ "type": "entry_appended", "entry": entry })
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[async_trait::async_trait]
@@ -51,14 +65,57 @@ impl crate::ext_headless::HeadlessSessionEntryAppender for PrintSessionEntryAppe
                 .find(|entry| entry.id() == id)
                 .ok_or_else(|| "appended session entry disappeared".to_string())?
         };
-        if self.json {
-            let entry = serde_json::to_value(entry).map_err(|e| e.to_string())?;
-            crate::cli_output::print_out(&format!(
-                "{}\n",
-                serde_json::json!({ "type": "entry_appended", "entry": entry })
-            ));
-        }
-        Ok(())
+        self.emit_entry(entry)
+    }
+
+    async fn append_usage(
+        &self,
+        record: crate::ext_headless::SessionUsageRecord,
+    ) -> Result<(), String> {
+        let entry = {
+            let mut session = self.session.lock().await;
+            let id = session
+                .append_usage_attributed(
+                    &record.kind,
+                    &record.provider,
+                    &record.model,
+                    record.usage,
+                    record.note,
+                    record.attribution,
+                )
+                .map_err(|e| e.to_string())?;
+            session
+                .entries()
+                .into_iter()
+                .find(|entry| entry.id() == id)
+                .ok_or_else(|| "appended session entry disappeared".to_string())?
+        };
+        self.emit_entry(entry)
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::subagent_tool::SubagentUsageRecorder for PrintSessionEntryAppender {
+    async fn record_subagent_usage(
+        &self,
+        provider: &str,
+        model: &str,
+        usage: tack_ai::Usage,
+        note: Option<String>,
+        attribution: Option<tack_session::UsageAttribution>,
+    ) -> Result<(), String> {
+        <Self as crate::ext_headless::HeadlessSessionEntryAppender>::append_usage(
+            self,
+            crate::ext_headless::SessionUsageRecord {
+                kind: "subagent".to_string(),
+                provider: provider.to_string(),
+                model: model.to_string(),
+                usage,
+                note,
+                attribution,
+            },
+        )
+        .await
     }
 }
 
@@ -176,6 +233,7 @@ pub fn assemble_system_prompt(
     agent_dir: &std::path::Path,
     settings: &Settings,
     custom_prompt: Option<&str>,
+    model: Option<&tack_ai::Model>,
     selected_tools: &[String],
     flags: &crate::cli_flags::CliFlags,
 ) -> String {
@@ -310,6 +368,7 @@ pub fn assemble_system_prompt(
         tool_snippets: TOOL_SNIPPETS,
         prompt_guidelines: &guidelines,
         append_system_prompt: append_system_prompt.as_deref(),
+        model,
         cwd,
         context_files: &context_files,
         skills: &skills,
@@ -466,12 +525,13 @@ pub async fn run_print(options: PrintOptions) -> Result<i32> {
         crate::project_trust::is_trusted(&options.cwd, &agent_dir),
         bridge_state.clone(),
     );
+    let session_appender = Arc::new(PrintSessionEntryAppender {
+        session: session.clone(),
+        json: flags.mode_json,
+    });
     ext_services
         .session_control()
-        .set_appender(Arc::new(PrintSessionEntryAppender {
-            session: session.clone(),
-            json: flags.mode_json,
-        }));
+        .set_appender(session_appender.clone());
     let mut extensions = crate::extension_host::ExtensionManager::load(
         &options.cwd,
         &agent_dir,
@@ -553,6 +613,7 @@ pub async fn run_print(options: PrintOptions) -> Result<i32> {
                     .then_some(settings.subagents_max_concurrent),
                 (settings.subagents_budget_tokens > 0).then_some(settings.subagents_budget_tokens),
             )
+            .with_usage_recorder(session_appender)
             // Plugin inheritance (subagents.inheritPlugins): hook bridges
             // and plugin tools shared from this session's extensions.
             .with_plugin_inheritance(settings.subagents_inherit_plugins)
@@ -638,6 +699,7 @@ pub async fn run_print(options: PrintOptions) -> Result<i32> {
         &agent_dir,
         &settings,
         options.system_prompt.as_deref(),
+        Some(&options.model),
         &selected_tools,
         flags,
     );
@@ -760,6 +822,10 @@ pub async fn run_print(options: PrintOptions) -> Result<i32> {
             &settings.fallback_models,
             &options.model,
             &agent_dir,
+        ),
+        missing_tool_error: crate::cli_flags::deferred_tool_missing_error(
+            &tool_pool,
+            &dynamic_tool_pool,
         ),
         tool_pool,
         dynamic_tool_pool,
@@ -1113,6 +1179,52 @@ mod tests {
         }
     }
 
+    #[test]
+    fn assembled_prompt_names_current_model_without_replacing_custom_prompt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let agent_dir = tmp.path().join("agent");
+        let settings = crate::settings::Settings::default();
+        let flags = crate::cli_flags::CliFlags {
+            no_skills: true,
+            no_context_files: true,
+            ..Default::default()
+        };
+        let tools = vec!["read".to_string()];
+        let model = tack_ai::Model {
+            id: "claude-sonnet-5-6".into(),
+            name: "Claude Sonnet 5.6".into(),
+            api: "anthropic-messages".into(),
+            provider: "anthropic".into(),
+            base_url: "https://api.anthropic.com".into(),
+            reasoning: true,
+            thinking_level_map: None,
+            input: vec![tack_ai::InputKind::Text],
+            cost: tack_ai::ModelCost::default(),
+            context_window: 200_000,
+            max_tokens: 64_000,
+            sampling_params: None,
+            headers: None,
+            compat: None,
+            rank: None,
+            label: None,
+        };
+        let prompt = super::assemble_system_prompt(
+            tmp.path(),
+            &agent_dir,
+            &settings,
+            Some("You are Exact."),
+            Some(&model),
+            &tools,
+            &flags,
+        );
+
+        assert!(prompt.starts_with("You are Exact.\n\n"));
+        assert!(prompt.contains(&tack_agent_core::render_model_section(&model)));
+        assert!(
+            prompt.find("<model>").unwrap() < prompt.find("Current working directory:").unwrap()
+        );
+    }
+
     /// A disabled feature must be invisible in the system prompt: no
     /// guideline, no memory section.
     #[test]
@@ -1131,8 +1243,15 @@ mod tests {
         let flags = crate::cli_flags::CliFlags::default();
 
         let enabled = crate::settings::Settings::default();
-        let prompt =
-            super::assemble_system_prompt(tmp.path(), &agent_dir, &enabled, None, &tools, &flags);
+        let prompt = super::assemble_system_prompt(
+            tmp.path(),
+            &agent_dir,
+            &enabled,
+            None,
+            None,
+            &tools,
+            &flags,
+        );
         assert!(
             prompt.contains("lsp tool"),
             "lsp guideline expected when enabled"
@@ -1145,8 +1264,15 @@ mod tests {
         let disabled = crate::settings::Settings::from_raw(serde_json::json!({
             "features": { "lsp": false, "memory": false }
         }));
-        let prompt =
-            super::assemble_system_prompt(tmp.path(), &agent_dir, &disabled, None, &tools, &flags);
+        let prompt = super::assemble_system_prompt(
+            tmp.path(),
+            &agent_dir,
+            &disabled,
+            None,
+            None,
+            &tools,
+            &flags,
+        );
         assert!(
             !prompt.contains("lsp tool"),
             "lsp guideline leaked:\n{prompt}"
@@ -1185,8 +1311,15 @@ mod tests {
         let settings = crate::settings::Settings::default();
         let flags = crate::cli_flags::CliFlags::default();
         let tools: Vec<String> = vec!["read".into()];
-        let prompt =
-            super::assemble_system_prompt(tmp.path(), &agent_dir, &settings, None, &tools, &flags);
+        let prompt = super::assemble_system_prompt(
+            tmp.path(),
+            &agent_dir,
+            &settings,
+            None,
+            None,
+            &tools,
+            &flags,
+        );
         assert!(prompt.contains("Project memory"), "missing:\n{prompt}");
         assert!(prompt.contains("repo-uses-mold"), "missing:\n{prompt}");
         assert!(prompt.contains("User memory"), "missing:\n{prompt}");
@@ -1216,8 +1349,15 @@ mod tests {
         assert_eq!(settings.memory_directory.as_deref(), Some(custom.as_path()));
         let flags = crate::cli_flags::CliFlags::default();
         let tools: Vec<String> = vec!["read".into()];
-        let prompt =
-            super::assemble_system_prompt(tmp.path(), &agent_dir, &settings, None, &tools, &flags);
+        let prompt = super::assemble_system_prompt(
+            tmp.path(),
+            &agent_dir,
+            &settings,
+            None,
+            None,
+            &tools,
+            &flags,
+        );
         assert!(prompt.contains("global-pref"), "missing:\n{prompt}");
     }
 }

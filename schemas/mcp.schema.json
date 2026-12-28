@@ -1,0 +1,188 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/Tack-AI/tack/main/schemas/mcp.schema.json",
+  "title": "Tack MCP server configuration",
+  "type": "object",
+  "properties": {
+    "$schema": { "type": "string" },
+    "mcpServers": {
+      "type": "object",
+      "patternProperties": {
+        "^[A-Za-z0-9_-]+$": {
+          "anyOf": [
+            { "$ref": "#/$defs/stdioServer" },
+            { "$ref": "#/$defs/httpServer" },
+            { "$ref": "#/$defs/sseServer" },
+            { "$ref": "#/$defs/overrideServer" }
+          ]
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "exposure": {
+      "enum": ["direct", "deferred", "hidden", "codemode", "codemode-deferred"],
+      "description": "How tools reach the model. codemode values are accepted for pi compatibility and mapped to deferred."
+    },
+    "commonProperties": {
+      "enabled": {
+        "type": "boolean",
+        "default": true,
+        "description": "Set false to keep the entry without connecting."
+      },
+      "timeout": {
+        "type": "number",
+        "minimum": 0,
+        "default": 60,
+        "description": "Per-request timeout in seconds; 0 disables it. Progress notifications reset the clock."
+      },
+      "protocol": {
+        "enum": ["auto", "2026-07-28", "initialize", "2025-11-25", "2025-06-18", "2025-03-26"],
+        "default": "auto",
+        "description": "MCP lifecycle. auto retries server/discover only after an initialize rejection; legacy aliases keep initialize."
+      },
+      "exposure": { "$ref": "#/$defs/exposure" },
+      "toolExposure": {
+        "type": "object",
+        "additionalProperties": { "$ref": "#/$defs/exposure" },
+        "description": "Per-tool exposure overrides keyed by exact names or * patterns. Exact names win; the longest matching pattern wins."
+      }
+    },
+    "oauth": {
+      "anyOf": [
+        { "const": true },
+        {
+          "type": "object",
+          "properties": {
+            "clientId": { "type": "string" },
+            "clientSecret": {
+              "type": "string",
+              "description": "OAuth client secret; ${NAME} expands an environment variable."
+            },
+            "scopes": {
+              "type": "array",
+              "items": { "type": "string" }
+            },
+            "callbackPort": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 65535
+            },
+            "callbackUrl": {
+              "type": "string",
+              "pattern": "^http://(localhost|127\\.0\\.0\\.1|\\[::1\\])(:[0-9]+)?(/[^?#]*)?$"
+            },
+            "authServerMetadataUrl": {
+              "type": "string",
+              "pattern": "^(https://\\S|http://(localhost|127\\.0\\.0\\.1|\\[::1\\])([:/]|$))"
+            }
+          },
+          "additionalProperties": false
+        }
+      ],
+      "description": "OAuth 2.1 settings; true requests authorization with dynamic registration on 401."
+    },
+    "providerAuth": {
+      "type": "object",
+      "properties": {
+        "provider": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Model provider whose credential authorizes this Streamable HTTP server."
+        }
+      },
+      "required": ["provider"],
+      "additionalProperties": false,
+      "description": "Allowed only in user-level configuration or installed extensions. Requires HTTPS except on loopback."
+    },
+    "overrideServer": {
+      "type": "object",
+      "properties": {
+        "enabled": { "$ref": "#/$defs/commonProperties/enabled" },
+        "exposure": { "$ref": "#/$defs/exposure" },
+        "toolExposure": { "$ref": "#/$defs/commonProperties/toolExposure" }
+      },
+      "additionalProperties": false,
+      "description": "Project-only sparse override of a same-named user-level server; transport and credentials are inherited."
+    },
+    "stdioServer": {
+      "type": "object",
+      "properties": {
+        "type": { "const": "stdio" },
+        "command": {
+          "type": "string",
+          "description": "One executable, not a shell command string; put arguments in args."
+        },
+        "args": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "env": {
+          "type": "object",
+          "additionalProperties": { "type": "string" },
+          "description": "Environment additions; ${NAME} expands an environment variable."
+        },
+        "enabled": { "$ref": "#/$defs/commonProperties/enabled" },
+        "timeout": { "$ref": "#/$defs/commonProperties/timeout" },
+        "protocol": { "$ref": "#/$defs/commonProperties/protocol" },
+        "exposure": { "$ref": "#/$defs/exposure" },
+        "toolExposure": { "$ref": "#/$defs/commonProperties/toolExposure" }
+      },
+      "required": ["command"],
+      "additionalProperties": false
+    },
+    "httpServer": {
+      "type": "object",
+      "properties": {
+        "type": { "enum": ["http", "streamable-http"] },
+        "url": {
+          "type": "string",
+          "pattern": "^https?://\\S",
+          "description": "Streamable HTTP endpoint."
+        },
+        "headers": {
+          "type": "object",
+          "additionalProperties": { "type": "string" },
+          "description": "Headers sent with every request; ${NAME} expands an environment variable."
+        },
+        "oauth": { "$ref": "#/$defs/oauth" },
+        "auth": { "$ref": "#/$defs/providerAuth" },
+        "enabled": { "$ref": "#/$defs/commonProperties/enabled" },
+        "timeout": { "$ref": "#/$defs/commonProperties/timeout" },
+        "protocol": { "$ref": "#/$defs/commonProperties/protocol" },
+        "exposure": { "$ref": "#/$defs/exposure" },
+        "toolExposure": { "$ref": "#/$defs/commonProperties/toolExposure" }
+      },
+      "required": ["url"],
+      "additionalProperties": false
+    },
+    "sseServer": {
+      "type": "object",
+      "properties": {
+        "type": { "const": "sse" },
+        "url": {
+          "type": "string",
+          "pattern": "^https?://\\S",
+          "description": "Legacy SSE endpoint (protocol 2024-11-05)."
+        },
+        "headers": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
+        "oauth": { "$ref": "#/$defs/oauth" },
+        "enabled": { "$ref": "#/$defs/commonProperties/enabled" },
+        "timeout": { "$ref": "#/$defs/commonProperties/timeout" },
+        "protocol": {
+          "enum": ["auto", "initialize", "2025-11-25", "2025-06-18", "2025-03-26"],
+          "description": "Legacy SSE always uses initialize; auto has the same behavior."
+        },
+        "exposure": { "$ref": "#/$defs/exposure" },
+        "toolExposure": { "$ref": "#/$defs/commonProperties/toolExposure" }
+      },
+      "required": ["type", "url"],
+      "additionalProperties": false
+    }
+  }
+}

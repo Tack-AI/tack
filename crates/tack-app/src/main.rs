@@ -357,6 +357,8 @@ enum Command {
 
 #[derive(Subcommand)]
 enum McpCommand {
+    /// Print the JSON Schema for mcp.json (editor validation/completion)
+    Schema,
     /// List configured MCP servers with connection status and tools
     /// (exits non-zero when an entry is invalid or an enabled server is
     /// not connected)
@@ -1018,6 +1020,7 @@ async fn cmd_mcp(command: &McpCommand) -> Result<()> {
     let agent_dir = tack_session::default_agent_dir();
     let cwd = std::env::current_dir()?;
     match command {
+        McpCommand::Schema => tack_app::mcp_schema::print_schema(),
         McpCommand::List => tack_app::mcp_cli::list(&cwd, &agent_dir).await,
         McpCommand::Add {
             name,
@@ -1896,23 +1899,51 @@ fn list_providers() {
     );
 }
 
+/// Filter one provider's catalog and order it by rank (unset = 0), then ID.
+fn filtered_models_for_list<'a>(
+    provider: &str,
+    catalog: &'a [tack_ai::Model],
+    pattern: &str,
+) -> Vec<&'a tack_ai::Model> {
+    let pattern = pattern.to_lowercase();
+    let mut models = catalog
+        .iter()
+        .filter(|m| {
+            let full = format!("{}/{}", provider, m.id);
+            pattern.is_empty()
+                || full.to_lowercase().contains(&pattern)
+                || m.name.to_lowercase().contains(&pattern)
+                || m.label
+                    .as_deref()
+                    .is_some_and(|label| label.to_lowercase().contains(&pattern))
+        })
+        .collect::<Vec<_>>();
+    models.sort_by(|a, b| {
+        a.rank
+            .unwrap_or(0)
+            .cmp(&b.rank.unwrap_or(0))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    models
+}
+
+fn format_model_list_row(provider: &str, model: &tack_ai::Model) -> String {
+    let label = model
+        .label
+        .as_deref()
+        .map(|label| format!(" · {label}"))
+        .unwrap_or_default();
+    format!("    {provider}/{}{label}\t{}", model.id, model.name)
+}
+
 /// `tack models [pattern]` / `--list-models [pattern]`: catalog grouped by
 /// provider, with an auth marker on each provider header.
 fn list_models(pattern: &str) {
     let agent_dir = tack_session::default_agent_dir();
-    let pattern = pattern.to_lowercase();
     let custom = tack_ai::providers::load_custom_providers(&agent_dir);
     for def in tack_ai::providers::BUILTIN_PROVIDERS {
         let catalog = tack_ai::providers::builtin_models(def.id);
-        let models = catalog
-            .iter()
-            .filter(|m| {
-                let full = format!("{}/{}", def.id, m.id);
-                pattern.is_empty()
-                    || full.to_lowercase().contains(&pattern)
-                    || m.name.to_lowercase().contains(&pattern)
-            })
-            .collect::<Vec<_>>();
+        let models = filtered_models_for_list(def.id, &catalog, pattern);
         if models.is_empty() {
             continue;
         }
@@ -1923,20 +1954,11 @@ fn list_models(pattern: &str) {
         };
         println!("{mark} {} — {}", def.id, def.name);
         for m in models {
-            println!("    {}/{}\t{}", def.id, m.id, m.name);
+            println!("{}", format_model_list_row(def.id, m));
         }
     }
     for cp in &custom {
-        let models = cp
-            .models
-            .iter()
-            .filter(|m| {
-                let full = format!("{}/{}", cp.id, m.id);
-                pattern.is_empty()
-                    || full.to_lowercase().contains(&pattern)
-                    || m.name.to_lowercase().contains(&pattern)
-            })
-            .collect::<Vec<_>>();
+        let models = filtered_models_for_list(&cp.id, &cp.models, pattern);
         if models.is_empty() {
             continue;
         }
@@ -1947,7 +1969,7 @@ fn list_models(pattern: &str) {
         };
         println!("{mark} {} — custom (models.json)", cp.id);
         for m in models {
-            println!("    {}/{}\t{}", cp.id, m.id, m.name);
+            println!("{}", format_model_list_row(&cp.id, m));
         }
     }
 }
@@ -1963,6 +1985,52 @@ fn custom_provider_ready(agent_dir: &std::path::Path, provider_id: &str) -> bool
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod cli_tests {
+    fn listed_model(id: &str, rank: Option<i32>, label: Option<&str>) -> tack_ai::Model {
+        let mut value = serde_json::json!({
+            "id": id,
+            "name": format!("{id} name"),
+            "api": "openai-completions",
+            "provider": "acme",
+            "baseUrl": "https://acme.example.com/v1",
+            "reasoning": false,
+            "input": ["text"],
+            "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+            "contextWindow": 1000,
+            "maxTokens": 100
+        });
+        if let Some(rank) = rank {
+            value["rank"] = rank.into();
+        }
+        if let Some(label) = label {
+            value["label"] = label.into();
+        }
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn model_list_searches_labels_and_sorts_by_rank_then_id() {
+        let models = vec![
+            listed_model("zeta", None, Some("preset")),
+            listed_model("draft", Some(2), Some("draft helper")),
+            listed_model("alpha", None, None),
+        ];
+        let listed = super::filtered_models_for_list("acme", &models, "");
+        assert_eq!(
+            listed
+                .iter()
+                .map(|model| model.id.as_str())
+                .collect::<Vec<_>>(),
+            ["alpha", "zeta", "draft"]
+        );
+        let matching = super::filtered_models_for_list("acme", &models, "HELPER");
+        assert_eq!(matching.len(), 1);
+        assert_eq!(matching[0].id, "draft");
+        assert_eq!(
+            super::format_model_list_row("acme", matching[0]),
+            "    acme/draft · draft helper\tdraft name"
+        );
+    }
+
     #[test]
     fn agent_dir_flag_parses() {
         use clap::Parser;

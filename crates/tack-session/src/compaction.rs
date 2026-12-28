@@ -1428,6 +1428,8 @@ mod tests {
 
     fn summary_model(max_tokens: u32) -> tack_ai::Model {
         tack_ai::Model {
+            rank: None,
+            label: None,
             id: "summary-model".into(),
             name: "Summary model".into(),
             api: "mock".into(),

@@ -13,6 +13,8 @@ async fn main() {
 
     let model = match provider_name.as_str() {
         "anthropic" => Model {
+            rank: None,
+            label: None,
             id: std::env::var("ANTHROPIC_MODEL").unwrap_or_else(|_| "claude-haiku-4-5".to_string()),
             name: "Claude".to_string(),
             api: "anthropic-messages".to_string(),
@@ -32,6 +34,8 @@ async fn main() {
             compat: None,
         },
         "openai" => Model {
+            rank: None,
+            label: None,
             id: "gpt-5-mini".to_string(),
             name: "GPT mini".to_string(),
             api: "openai-completions".to_string(),

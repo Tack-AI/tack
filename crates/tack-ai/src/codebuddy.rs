@@ -390,6 +390,8 @@ fn estimate_max_tokens(id: &str) -> u32 {
 
 fn codebuddy_model(id: &str, name: &str) -> Model {
     Model {
+        rank: None,
+        label: None,
         provider: PROVIDER_ID.to_string(),
         id: id.to_string(),
         name: name.to_string(),
@@ -3888,6 +3890,8 @@ mod shutdown_tests {
 
     fn mock_model() -> Model {
         Model {
+            rank: None,
+            label: None,
             provider: PROVIDER_ID.into(),
             id: "mock-shutdown".into(),
             name: "Mock Model".into(),

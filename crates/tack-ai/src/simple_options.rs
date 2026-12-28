@@ -173,6 +173,8 @@ mod tests {
 
     fn model_with(max_tokens: u32, context_window: u32) -> Model {
         Model {
+            rank: None,
+            label: None,
             id: "gpt-4o-mini".to_string(),
             name: "GPT-4o mini".to_string(),
             api: "openai-completions".to_string(),

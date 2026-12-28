@@ -20,9 +20,9 @@ from .peer import (
     PeerError,
 )
 from .provider import ProviderEvents, ProviderStreamCx
-from .types import ProviderEventKind
+from .types import AppendUsageParams, ProviderEventKind
 
-PROTOCOL_VERSION = "3.2.0"
+PROTOCOL_VERSION = "3.3.0"
 ERR_INVALID_PARAMS = -32602
 ERR_CAPABILITY_NOT_GRANTED = -32002
 
@@ -119,6 +119,10 @@ class Host:
         if data is not None:
             params["data"] = data
         await self._peer.call("session/appendEntry", params)
+
+    async def append_usage(self, record: AppendUsageParams) -> None:
+        """Record model usage without adding a transcript/context message."""
+        await self._peer.call("session/appendUsage", dict(record))
 
     async def snapshot(self) -> dict:
         return await self._peer.call("snapshot/get", None)

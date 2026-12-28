@@ -47,6 +47,8 @@ export const SESSION_GET = "session/get";
 export const SESSION_SEND_USER_MESSAGE = "session/sendUserMessage";
 /** [plugin-to-host] Append a custom entry to the current session (requires the sessionControl host capability). */
 export const SESSION_APPEND_ENTRY = "session/appendEntry";
+/** [plugin-to-host] Record model-attributed usage outside the model-visible transcript (requires the sessionControl host capability). */
+export const SESSION_APPEND_USAGE = "session/appendUsage";
 /** [plugin-to-host] Versioned read-only session digest. historyVersion and compactionRevision let the plugin detect staleness between calls without re-fetching. */
 export const SNAPSHOT_GET = "snapshot/get";
 /** [plugin-to-host] Read the plugin's effective configuration (host-validated against the declared config schema; invalid user config degrades to defaults with a load warning). */
@@ -94,6 +96,17 @@ export interface AfterToolCallPatch {
 export interface AppendEntryParams {
   "customType": string;
   "data"?: any;
+}
+
+/** session/appendUsage params: record usage that must not become an LLM context or transcript message. */
+export interface AppendUsageParams {
+  /** Usage source, for example subagent or cache_warm. */
+  "kind": string;
+  "model": string;
+  /** Optional human-readable qualifier. */
+  "note"?: string;
+  "provider": string;
+  "usage": Usage;
 }
 
 /** A claimed approval decision (a null method result passes to the next reviewer). */
@@ -490,6 +503,27 @@ export interface UiNotifyParams {
 export interface UiSelectParams {
   "options": Array<string>;
   "title": string;
+}
+
+/** Token and cost accounting in pi's provider-shaped Usage format. */
+export interface Usage {
+  "cacheRead": number;
+  "cacheWrite": number;
+  "cacheWrite1h"?: number;
+  "cost": UsageCost;
+  "input": number;
+  "output": number;
+  "reasoning"?: number;
+  "totalTokens": number;
+}
+
+/** Provider-reported or calculated cost breakdown for a usage record. */
+export interface UsageCost {
+  "cacheRead": number;
+  "cacheWrite": number;
+  "input": number;
+  "output": number;
+  "total": number;
 }
 
 /** Interception verdict. deny carries reason (becomes the error tool result); rewrite carries arguments (the full replacement). */

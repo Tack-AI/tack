@@ -761,6 +761,8 @@ mod tests {
 
     fn test_model() -> Model {
         Model {
+            rank: None,
+            label: None,
             id: "mistral-large-latest".into(),
             name: "Mistral Large".into(),
             api: "mistral-conversations".into(),

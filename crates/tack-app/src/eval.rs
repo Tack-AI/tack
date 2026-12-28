@@ -238,6 +238,7 @@ async fn run_agent_once(
         ),
         tool_pool: Vec::new(),
         dynamic_tool_pool: None,
+        missing_tool_error: None,
         retry_cancel: None,
     };
     let context = AgentContext {

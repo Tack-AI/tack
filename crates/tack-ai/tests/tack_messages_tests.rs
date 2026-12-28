@@ -87,6 +87,8 @@ async fn serve_repeated(
 
 fn make_model(base_url: &str) -> Model {
     Model {
+        rank: None,
+        label: None,
         id: "test-model".to_string(),
         name: "Test".to_string(),
         api: "tack-messages".to_string(),

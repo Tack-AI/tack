@@ -272,6 +272,21 @@ pub fn fuzzy_filter<T, F>(items: Vec<T>, query: &str, get_text: F) -> Vec<T>
 where
     F: Fn(&T) -> String,
 {
+    fuzzy_filter_with_penalty(items, query, get_text, |_| 0.0)
+}
+
+/// [`fuzzy_filter`] with a per-item score penalty. Lower ranks should use a
+/// positive penalty to demote secondary entries without hiding them.
+pub fn fuzzy_filter_with_penalty<T, F, P>(
+    items: Vec<T>,
+    query: &str,
+    get_text: F,
+    get_penalty: P,
+) -> Vec<T>
+where
+    F: Fn(&T) -> String,
+    P: Fn(&T) -> f64,
+{
     if query.trim().is_empty() {
         return items;
     }
@@ -287,6 +302,7 @@ where
     let mut results = Vec::new();
     for item in items {
         let text = get_text(&item);
+        let penalty = get_penalty(&item);
         let mut total_score = 0.0;
         let mut all_match = true;
         for token in &tokens {
@@ -299,7 +315,7 @@ where
             }
         }
         if all_match {
-            results.push((item, total_score));
+            results.push((item, total_score + penalty));
         }
     }
 
@@ -401,7 +417,7 @@ impl Default for SelectList {
 
 #[cfg(test)]
 mod tests {
-    use super::{fuzzy_filter, fuzzy_match_scored};
+    use super::{fuzzy_filter, fuzzy_filter_with_penalty, fuzzy_match_scored};
 
     #[test]
     fn empty_query_matches_with_zero_score() {
@@ -522,5 +538,18 @@ mod tests {
         let display = format!("{} {}", model.id, model.provider);
         let filtered = fuzzy_filter(vec![display], "openai-codex/gpt-5.5", |item| item.clone());
         assert_eq!(filtered, vec!["gpt-5.5 openai-codex"]);
+    }
+
+    #[test]
+    fn fuzzy_filter_penalty_demotes_similar_matches_without_hiding_them() {
+        let items = vec![("primary", 0.0), ("primary-draft", 5.0)];
+        let filtered = fuzzy_filter_with_penalty(
+            items,
+            "primary",
+            |(text, _)| (*text).to_string(),
+            |(_, penalty)| *penalty,
+        );
+        assert_eq!(filtered.len(), 2);
+        assert_eq!(filtered[0].0, "primary");
     }
 }

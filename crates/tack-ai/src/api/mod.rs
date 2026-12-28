@@ -9,6 +9,7 @@ pub mod google_vertex;
 pub mod mistral_conversations;
 pub mod openai_completions;
 pub mod openai_responses;
+pub(crate) mod strict_tool_rejections;
 pub mod tack_messages;
 pub mod vertex_adc;
 
@@ -905,6 +906,8 @@ mod tests {
 
     fn test_message() -> crate::types::AssistantMessage {
         crate::types::AssistantMessage::pending(&crate::types::Model {
+            rank: None,
+            label: None,
             id: "m".into(),
             name: "m".into(),
             api: "test".into(),

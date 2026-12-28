@@ -27,6 +27,8 @@ fn spec(id: &str) -> RuntimeProviderSpec {
             headers: None,
             compat: None,
             sampling_params: None,
+            rank: None,
+            label: None,
         }],
     }
 }
@@ -34,7 +36,10 @@ fn spec(id: &str) -> RuntimeProviderSpec {
 #[test]
 fn runtime_provider_resolves_as_model() {
     let id = "test-rt-provider";
-    tack_ai::providers::register_runtime_provider(spec(id)).unwrap();
+    let mut spec = spec(id);
+    spec.models[0].rank = Some(2);
+    spec.models[0].label = Some("secondary".to_string());
+    tack_ai::providers::register_runtime_provider(spec).unwrap();
 
     let agent_dir = tempfile::tempdir().unwrap();
     let model = tack_app::model::resolve_model(id, Some("test-model-1"), agent_dir.path()).unwrap();
@@ -42,6 +47,8 @@ fn runtime_provider_resolves_as_model() {
     assert_eq!(model.api, "openai-completions");
     assert_eq!(model.base_url, "http://localhost:9999");
     assert_eq!(model.context_window, 128_000);
+    assert_eq!(model.rank, Some(2));
+    assert_eq!(model.label.as_deref(), Some("secondary"));
 
     // Default model = first registered.
     let default = tack_app::model::resolve_model(id, None, agent_dir.path()).unwrap();

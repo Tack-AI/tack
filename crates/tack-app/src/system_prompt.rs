@@ -86,6 +86,10 @@ pub struct SystemPromptOptions<'a> {
     pub tool_snippets: &'a [(&'a str, &'a str)],
     pub prompt_guidelines: &'a [String],
     pub append_system_prompt: Option<&'a str>,
+    /// Identity of the model this prompt is sent to. Rendered immediately
+    /// before the working-directory suffix so model switches leave the
+    /// cacheable prompt prefix untouched.
+    pub model: Option<&'a tack_ai::Model>,
     pub cwd: &'a Path,
     pub context_files: &'a [ContextFile],
     pub skills: &'a [Skill],
@@ -122,7 +126,18 @@ pub fn build_system_prompt(options: &SystemPromptOptions) -> String {
             prompt.push_str(&format_skills_for_prompt(skills));
         }
 
-        prompt.push_str(&format!("\nCurrent working directory: {prompt_cwd}\n"));
+        if let Some(model) = options.model {
+            prompt.push_str("\n\n");
+            prompt.push_str(&tack_agent_core::render_model_section(model));
+        }
+        let cwd_separator = if options.model.is_some() {
+            "\n\n"
+        } else {
+            "\n"
+        };
+        prompt.push_str(&format!(
+            "{cwd_separator}Current working directory: {prompt_cwd}\n"
+        ));
         return prompt;
     }
 
@@ -228,7 +243,18 @@ pub fn build_system_prompt(options: &SystemPromptOptions) -> String {
         prompt.push_str(&format_skills_for_prompt(skills));
     }
 
-    prompt.push_str(&format!("\nCurrent working directory: {prompt_cwd}"));
+    if let Some(model) = options.model {
+        prompt.push_str("\n\n");
+        prompt.push_str(&tack_agent_core::render_model_section(model));
+    }
+    let cwd_separator = if options.model.is_some() {
+        "\n\n"
+    } else {
+        "\n"
+    };
+    prompt.push_str(&format!(
+        "{cwd_separator}Current working directory: {prompt_cwd}"
+    ));
     prompt
 }
 
@@ -246,10 +272,72 @@ mod tests {
             tool_snippets: &snippets,
             prompt_guidelines: &[],
             append_system_prompt: None,
+            model: None,
             cwd: Path::new("/tmp"),
             context_files: &[],
             skills: &[],
         })
+    }
+
+    fn test_model(name: &str, id: &str) -> tack_ai::Model {
+        tack_ai::Model {
+            rank: None,
+            label: None,
+            id: id.into(),
+            name: name.into(),
+            api: "test".into(),
+            provider: "openrouter".into(),
+            base_url: "http://localhost".into(),
+            reasoning: false,
+            thinking_level_map: None,
+            input: vec![tack_ai::InputKind::Text],
+            cost: tack_ai::ModelCost::default(),
+            context_window: 100_000,
+            max_tokens: 4_096,
+            sampling_params: None,
+            headers: None,
+            compat: None,
+        }
+    }
+
+    #[test]
+    fn model_identity_precedes_cwd_for_default_and_custom_prompts() {
+        let selected = vec!["read".to_string()];
+        let snippets = [("read", "Read files")];
+        let model = test_model("Qwen4 35B A3B", "qwen/qwen4-35b-a3b");
+        let prompt = build_system_prompt(&SystemPromptOptions {
+            custom_prompt: None,
+            selected_tools: &selected,
+            tool_snippets: &snippets,
+            prompt_guidelines: &[],
+            append_system_prompt: None,
+            model: Some(&model),
+            cwd: Path::new("/tmp"),
+            context_files: &[],
+            skills: &[],
+        });
+        assert!(prompt.contains(
+            "<model>\nYou are powered by the model Qwen4 35B A3B (id: qwen/qwen4-35b-a3b, provider: openrouter).\n</model>\n\nCurrent working directory: /tmp"
+        ));
+        assert!(prompt.find("<model>").unwrap() > prompt.find("Guidelines:").unwrap());
+
+        let same_name = test_model("qwen/qwen4-35b-a3b", "qwen/qwen4-35b-a3b");
+        let custom = build_system_prompt(&SystemPromptOptions {
+            custom_prompt: Some("You are Exact."),
+            selected_tools: &[],
+            tool_snippets: &[],
+            prompt_guidelines: &[],
+            append_system_prompt: None,
+            model: Some(&same_name),
+            cwd: Path::new("/tmp"),
+            context_files: &[],
+            skills: &[],
+        });
+        assert_eq!(
+            custom,
+            "You are Exact.\n\n<model>\nYou are powered by the model qwen/qwen4-35b-a3b (provider: openrouter).\n</model>\n\nCurrent working directory: /tmp\n"
+        );
+        assert!(!prompt_for(&[]).contains("<model>"));
     }
 
     /// File-exploration guideline follows the selected shell tool(s)

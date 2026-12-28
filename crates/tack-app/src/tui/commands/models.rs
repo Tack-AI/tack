@@ -36,11 +36,7 @@ impl TuiApp {
                 {
                     continue;
                 }
-                entries.push(ModelEntry {
-                    provider: def.id.to_string(),
-                    id: model.id.clone(),
-                    name: model.name.clone(),
-                });
+                entries.push(ModelEntry::from_model(model));
             }
         }
         // Runtime (extension-registered) providers bring their own auth and
@@ -67,11 +63,7 @@ impl TuiApp {
                 continue;
             }
             for model in custom.models {
-                entries.push(ModelEntry {
-                    provider: custom.id.clone(),
-                    id: model.id.clone(),
-                    name: model.name,
-                });
+                entries.push(ModelEntry::from_model(&model));
             }
         }
         entries
@@ -84,7 +76,12 @@ impl TuiApp {
             .into_iter()
             .map(|e| {
                 let q = e.qualified();
-                SelectItem::new(q.clone(), q).with_description(e.name)
+                let label = e
+                    .label
+                    .as_ref()
+                    .map(|label| format!("{q} · {label}"))
+                    .unwrap_or_else(|| q.clone());
+                SelectItem::new(q, label).with_description(e.name)
             })
             .collect()
     }
@@ -98,21 +95,24 @@ impl TuiApp {
             .iter()
             .filter_map(|pattern| {
                 let (provider, id) = pattern.split_once('/')?;
-                let name = available
+                if let Some(entry) = available
                     .iter()
                     .find(|e| e.provider == provider && e.id == id)
-                    .map(|e| e.name.clone())
-                    .or_else(|| {
-                        tack_ai::providers::builtin_models(provider)
-                            .iter()
-                            .find(|m| m.id == id)
-                            .map(|m| m.name.clone())
-                    })
-                    .unwrap_or_else(|| id.to_string());
+                {
+                    return Some(entry.clone());
+                }
+                if let Some(model) = tack_ai::providers::builtin_models(provider)
+                    .iter()
+                    .find(|m| m.id == id)
+                {
+                    return Some(ModelEntry::from_model(model));
+                }
                 Some(ModelEntry {
                     provider: provider.to_string(),
                     id: id.to_string(),
-                    name,
+                    name: id.to_string(),
+                    rank: None,
+                    label: None,
                 })
             })
             .collect()
@@ -121,18 +121,25 @@ impl TuiApp {
     pub async fn command_model(&mut self, query: &str) {
         let entries = self.model_entries();
         if !query.is_empty() {
-            // Direct fuzzy pick without a dialog.
+            // Direct fuzzy pick without a dialog. Exact qualified IDs retain
+            // priority; fuzzy ties use the same label text and rank penalty
+            // as the interactive selector.
             let query = query.to_lowercase();
-            if let Some(entry) = entries
+            let selected = entries
                 .iter()
                 .find(|e| e.qualified().to_lowercase() == query)
+                .map(ModelEntry::qualified)
                 .or_else(|| {
-                    entries
-                        .iter()
-                        .find(|e| e.qualified().to_lowercase().contains(&query))
-                })
-            {
-                let value = entry.qualified();
+                    tack_tui::components::select_list::fuzzy_filter_with_penalty(
+                        (0..entries.len()).collect(),
+                        &query,
+                        |index| entries[*index].search_text(),
+                        |index| entries[*index].search_penalty(),
+                    )
+                    .first()
+                    .map(|index| entries[*index].qualified())
+                });
+            if let Some(value) = selected {
                 self.apply_select(SelectPurpose::Model, &value).await;
                 return;
             }

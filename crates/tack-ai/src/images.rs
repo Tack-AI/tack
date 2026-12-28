@@ -254,6 +254,8 @@ mod tests {
 
     fn model(base_url: &str) -> Model {
         Model {
+            rank: None,
+            label: None,
             id: "gemini-image".to_string(),
             name: "Gemini Image".to_string(),
             api: "openrouter-images".to_string(),

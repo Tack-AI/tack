@@ -4,6 +4,8 @@
 //!
 //! T3 adds autocomplete providers and jump-to-char.
 
+use std::{collections::HashMap, rc::Rc};
+
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::component::Component;
@@ -26,6 +28,23 @@ struct Snapshot {
     /// Approximate retained bytes (content + String headers), for the
     /// undo byte budget.
     bytes: usize,
+}
+
+#[derive(Debug)]
+struct VisualRow {
+    logical_line: usize,
+    chunk: usize,
+}
+
+/// Wrapped plain-text rows at one width. Chunks are shared by line text so
+/// editing one logical line does not rewrap the rest of a long prompt.
+#[derive(Debug)]
+struct VisualLayout {
+    width: usize,
+    lines: Vec<String>,
+    chunks: HashMap<String, Rc<Vec<Line>>>,
+    rows: Vec<VisualRow>,
+    first_rows: Vec<usize>,
 }
 
 fn lines_bytes(lines: &[String]) -> usize {
@@ -80,6 +99,7 @@ pub struct Editor {
     /// Max visible lines before the editor scrolls internally.
     pub max_height: u16,
     scroll_offset: usize,
+    layout: Option<VisualLayout>,
 }
 
 impl Default for Editor {
@@ -107,6 +127,7 @@ impl Default for Editor {
             padding_x: 0,
             max_height: 8,
             scroll_offset: 0,
+            layout: None,
         }
     }
 }
@@ -457,60 +478,155 @@ fn paste_marker(paste: &PasteBlock) -> String {
     }
 }
 
+impl Editor {
+    /// Return the current plain-text layout, reusing wrapped chunks for
+    /// logical lines whose text has not changed. The cursor is overlaid only
+    /// while rendering its single logical line, so cursor movement does not
+    /// invalidate this layout.
+    fn visual_layout(&mut self, width: usize) -> &VisualLayout {
+        let current = self
+            .layout
+            .as_ref()
+            .is_some_and(|layout| layout.width == width && layout.lines == self.lines);
+        if current {
+            return self.layout.as_ref().expect("layout checked above");
+        }
+
+        // The overwhelmingly common edit changes one logical line without
+        // adding/removing newlines. Patch just that row range instead of
+        // cloning the whole chunk map and row index on every keystroke.
+        let single_edit = self.layout.as_ref().and_then(|layout| {
+            (layout.width == width && layout.lines.len() == self.lines.len()).then(|| {
+                let mut changed = self
+                    .lines
+                    .iter()
+                    .zip(&layout.lines)
+                    .enumerate()
+                    .filter(|(_, (new, old))| new != old);
+                let first = changed.next().map(|(index, (new, _))| (index, new.clone()));
+                first.filter(|_| changed.next().is_none())
+            })?
+        });
+        if let Some((logical_line, text)) = single_edit {
+            let layout = self.layout.as_mut().expect("single edit needs layout");
+            let wrapped = layout.chunks.get(&text).cloned().unwrap_or_else(|| {
+                Rc::new(Line::styled(text.clone(), Style::default()).wrap(width))
+            });
+            let old_text = std::mem::replace(&mut layout.lines[logical_line], text.clone());
+            if !layout.lines.iter().any(|line| line == &old_text) {
+                layout.chunks.remove(&old_text);
+            }
+            layout.chunks.insert(text, wrapped.clone());
+
+            let start = layout.first_rows[logical_line];
+            let end = layout
+                .first_rows
+                .get(logical_line + 1)
+                .copied()
+                .unwrap_or(layout.rows.len());
+            let old_len = end - start;
+            let new_len = wrapped.len();
+            let replacement = (0..new_len).map(|chunk| VisualRow {
+                logical_line,
+                chunk,
+            });
+            drop(layout.rows.splice(start..end, replacement));
+            if new_len >= old_len {
+                let added = new_len - old_len;
+                for first in &mut layout.first_rows[logical_line + 1..] {
+                    *first += added;
+                }
+            } else {
+                let removed = old_len - new_len;
+                for first in &mut layout.first_rows[logical_line + 1..] {
+                    *first -= removed;
+                }
+            }
+            return self.layout.as_ref().expect("layout patched above");
+        }
+
+        let previous = self.layout.take();
+        let mut chunks: HashMap<String, Rc<Vec<Line>>> = HashMap::new();
+        let mut rows = Vec::new();
+        let mut first_rows = Vec::with_capacity(self.lines.len());
+        for (logical_line, text) in self.lines.iter().enumerate() {
+            let wrapped = chunks.entry(text.clone()).or_insert_with(|| {
+                previous
+                    .as_ref()
+                    .and_then(|layout| {
+                        if layout.width == width {
+                            layout.chunks.get(text)
+                        } else {
+                            None
+                        }
+                    })
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        Rc::new(Line::styled(text.clone(), Style::default()).wrap(width))
+                    })
+            });
+            first_rows.push(rows.len());
+            rows.extend((0..wrapped.len()).map(|chunk| VisualRow {
+                logical_line,
+                chunk,
+            }));
+        }
+        self.layout = Some(VisualLayout {
+            width,
+            lines: self.lines.clone(),
+            chunks,
+            rows,
+            first_rows,
+        });
+        self.layout.as_ref().expect("layout installed above")
+    }
+}
+
 impl Component for Editor {
     fn render(&mut self, width: u16) -> Vec<Line> {
         // Cells, not bytes: a non-ASCII (e.g. wide) gutter mismeasured by
         // .len() would skew every wrapped line.
         let gutter_w = crate::line::grapheme_width(&self.gutter) as u16;
-        let inner = width.saturating_sub(gutter_w + self.padding_x * 2) as usize;
-        let mut visual: Vec<(Line, bool)> = Vec::new(); // (line, is_gutter_row)
-        let mut cursor_visual_row: Option<usize> = None;
+        let inner = (width.saturating_sub(gutter_w + self.padding_x * 2) as usize).max(1);
+        let cursor_line = self.cursor_line;
+        let cursor_text = self.lines[cursor_line].clone();
+        let cursor_chunks = self.focused.then(|| {
+            // The cursor marker must be its own zero-width span: injected
+            // into the text string it gets fragmented by grapheme-based
+            // wrapping and can leak as a dangling APC sequence.
+            let byte = self.cursor_byte();
+            let text = &cursor_text;
+            Line::from_spans(vec![
+                Span::styled(text[..byte].to_string(), self.text_style),
+                Span::raw(crate::component::CURSOR_MARKER),
+                Span::styled(text[byte..].to_string(), self.text_style),
+            ])
+            .wrap(inner)
+        });
 
-        for (line_idx, text) in self.lines.iter().enumerate() {
-            let cursor_here = self.focused && line_idx == self.cursor_line;
-            let line = if cursor_here {
-                // The cursor marker must be its own zero-width span: injected
-                // into the text string it gets fragmented by grapheme-based
-                // wrapping (its 5 visible chars count toward the width), the
-                // pieces leak to the terminal as a dangling APC sequence, and
-                // the terminal swallows all subsequent output (screen freeze).
-                let byte = self.cursor_byte();
-                Line::from_spans(vec![
-                    Span::styled(text[..byte].to_string(), self.text_style),
-                    Span::raw(crate::component::CURSOR_MARKER),
-                    Span::styled(text[byte..].to_string(), self.text_style),
-                ])
-            } else {
-                Line::styled(text.clone(), self.text_style)
-            };
-            let wrapped = line.wrap(inner.max(1));
-            for (i, mut wrapped_line) in wrapped.into_iter().enumerate() {
-                if cursor_here && cursor_visual_row.is_none() {
-                    // Locate the marker row within the wrapped output
-                    // (span-wise contains: Line::text() would allocate a
-                    // concatenated copy per wrapped line).
-                    if wrapped_line
-                        .spans
+        let (cursor_visual_row, cursor_start, cursor_count, cached_cursor_count, row_count) = {
+            let layout = self.visual_layout(inner);
+            let cached_cursor_count = layout
+                .chunks
+                .get(&cursor_text)
+                .map_or(1, |chunks| chunks.len());
+            let cursor_count = cursor_chunks.as_ref().map_or(cached_cursor_count, Vec::len);
+            let cursor_start = layout.first_rows[cursor_line];
+            let cursor_row = cursor_chunks.as_ref().and_then(|chunks| {
+                chunks.iter().position(|line| {
+                    line.spans
                         .iter()
-                        .any(|s| s.text.contains(crate::component::CURSOR_MARKER))
-                    {
-                        cursor_visual_row = Some(visual.len());
-                    }
-                }
-                wrapped_line.spans.insert(
-                    0,
-                    Span::styled(
-                        if i == 0 {
-                            self.gutter.clone()
-                        } else {
-                            " ".repeat(gutter_w as usize)
-                        },
-                        self.gutter_style,
-                    ),
-                );
-                visual.push((wrapped_line, i == 0));
-            }
-        }
+                        .any(|span| span.text.contains(crate::component::CURSOR_MARKER))
+                })
+            });
+            (
+                cursor_row.map(|chunk| cursor_start + chunk),
+                cursor_start,
+                cursor_count,
+                cached_cursor_count,
+                layout.rows.len() - cached_cursor_count + cursor_count,
+            )
+        };
 
         // Keep the cursor row visible within max_height.
         let max = self.max_height.max(1) as usize;
@@ -520,11 +636,57 @@ impl Component for Editor {
         } else if cursor_visual_row >= self.scroll_offset + max {
             self.scroll_offset = cursor_visual_row + 1 - max;
         }
-        visual
-            .drain(self.scroll_offset.min(visual.len())..)
-            .take(max)
-            .map(|(l, _)| l)
-            .collect()
+        let start = self.scroll_offset.min(row_count);
+        let end = (start + max).min(row_count);
+        let layout = self.layout.as_ref().expect("render laid out above");
+        let text_style = self.text_style;
+        let plain_line = |row: &VisualRow| {
+            let mut line = layout.chunks[&self.lines[row.logical_line]][row.chunk].clone();
+            // Cached chunks carry no theme: restyle only the visible rows
+            // so a theme change cannot leave stale colors in the cache.
+            for span in &mut line.spans {
+                span.style = text_style;
+            }
+            (line, row.chunk == 0)
+        };
+        let mut visible = Vec::with_capacity(end - start);
+        for visual_index in start..end {
+            let (mut line, gutter_row) = if visual_index < cursor_start {
+                plain_line(&layout.rows[visual_index])
+            } else if visual_index < cursor_start + cursor_count {
+                if let Some(chunks) = &cursor_chunks {
+                    (
+                        chunks[visual_index - cursor_start].clone(),
+                        visual_index == cursor_start,
+                    )
+                } else {
+                    plain_line(&layout.rows[visual_index])
+                }
+            } else {
+                // Cursor wrapping can add/remove rows within this logical
+                // line. Shift only the suffix after that line; never truncate
+                // the cursor's actual chunks to the plain-text row count.
+                let plain_index = visual_index - (cursor_count - cached_cursor_count);
+                plain_line(&layout.rows[plain_index])
+            };
+            line.spans.insert(
+                0,
+                Span::styled(
+                    if gutter_row {
+                        self.gutter.clone()
+                    } else {
+                        " ".repeat(gutter_w as usize)
+                    },
+                    self.gutter_style,
+                ),
+            );
+            visible.push(line);
+        }
+        visible
+    }
+
+    fn invalidate(&mut self) {
+        self.layout = None;
     }
 
     fn handle_input(&mut self, event: &InputEvent) -> bool {
@@ -537,8 +699,6 @@ impl Component for Editor {
             _ => false,
         }
     }
-
-    fn invalidate(&mut self) {}
 }
 
 impl Editor {
@@ -870,5 +1030,126 @@ mod tests {
         assert_eq!(editor.history().len(), 1);
         assert_eq!(editor.history()[0], huge);
         assert_eq!(editor.history_bytes, huge.len() + 24);
+    }
+
+    #[test]
+    fn resize_never_reuses_chunks_from_another_width() {
+        let mut editor = Editor::new();
+        editor.gutter.clear();
+        editor.set_text("abcdefghijkl");
+        assert_eq!(editor.render(10).len(), 2);
+        let lines = editor.render(5);
+        let texts = lines.iter().map(|line| line.text()).collect::<Vec<_>>();
+        assert_eq!(texts, ["abcde", "fghij", "kl"]);
+    }
+
+    #[test]
+    fn cursor_wrap_count_never_drops_text_or_following_lines() {
+        let mut editor = Editor::new();
+        editor.gutter.clear();
+        editor.focused = true;
+        editor.max_height = 10;
+        editor.set_text("abcdefghijkl\nnext");
+        editor.cursor_line = 0;
+        editor.cursor_col = 6;
+        let lines = editor.render(5);
+        let texts = lines.iter().map(|line| line.text()).collect::<Vec<_>>();
+        assert_eq!(texts.len(), 5, "{texts:?}");
+        assert_eq!(texts.last().map(String::as_str), Some("next"));
+        assert_eq!(
+            texts.join("").replace(crate::component::CURSOR_MARKER, ""),
+            "abcdefghijklnext"
+        );
+    }
+
+    #[test]
+    fn cursor_only_render_reuses_the_layout() {
+        let mut editor = Editor::new();
+        editor.focused = true;
+        editor.set_text("first logical line\nsecond logical line");
+        editor.render(20);
+        let before = editor.layout.as_ref().unwrap() as *const VisualLayout;
+
+        editor.handle_input(&InputEvent::Key(KeyEvent::plain(Key::Left)));
+        editor.render(20);
+
+        let after = editor.layout.as_ref().unwrap() as *const VisualLayout;
+        assert!(
+            std::ptr::eq(before, after),
+            "cursor movement rewrapped text"
+        );
+    }
+
+    #[test]
+    fn edit_reuses_untouched_logical_line_chunks() {
+        let mut editor = Editor::new();
+        editor.set_text("first\nsecond");
+        editor.render(8);
+        let first = editor.layout.as_ref().unwrap().chunks["first"].clone();
+
+        editor.handle_input(&key('x'));
+        editor.render(8);
+
+        let layout = editor.layout.as_ref().unwrap();
+        assert!(Rc::ptr_eq(&first, &layout.chunks["first"]));
+        assert_eq!(editor.text(), "first\nsecondx");
+    }
+
+    #[test]
+    fn cached_chunks_follow_the_current_text_style() {
+        let mut editor = Editor::new();
+        editor.set_text("styled");
+        editor.render(20);
+        editor.text_style = Style::new().fg(crate::style::Color::Indexed(42));
+        let lines = editor.render(20);
+        assert!(
+            lines
+                .iter()
+                .flat_map(|line| &line.spans)
+                .any(|span| span.text.as_ref() == "styled" && span.style == editor.text_style)
+        );
+    }
+
+    #[test]
+    fn single_line_patch_matches_a_fresh_layout_when_wrap_count_changes() {
+        let mut editor = Editor::new();
+        editor.focused = true;
+        editor.set_text("short\nmiddle\nlast");
+        editor.render(10);
+        editor.cursor_line = 0;
+        editor.cursor_col = 5;
+        editor.insert_str(" with a much longer suffix");
+
+        let incremental = editor
+            .render(10)
+            .iter()
+            .map(|line| line.text())
+            .collect::<Vec<_>>();
+        editor.invalidate();
+        let fresh = editor
+            .render(10)
+            .iter()
+            .map(|line| line.text())
+            .collect::<Vec<_>>();
+        assert_eq!(incremental, fresh);
+        let layout = editor.layout.as_ref().unwrap();
+        assert!(layout.chunks.len() <= layout.lines.len());
+    }
+
+    #[test]
+    fn long_prompt_materializes_only_visible_rows() {
+        let mut editor = Editor::new();
+        editor.max_height = 7;
+        editor.focused = true;
+        editor.set_text(
+            &(0..1_000)
+                .map(|i| format!("line {i:04} with enough text to wrap at this width"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+        let lines = editor.render(30);
+        assert_eq!(lines.len(), 7);
+        assert!(lines.iter().any(|line| line.text().contains("0999")));
+        assert_eq!(editor.layout.as_ref().unwrap().rows.len(), 2_000);
     }
 }

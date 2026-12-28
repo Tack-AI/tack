@@ -80,6 +80,16 @@ Rust workspace 的各个 crate **不发布到 crates.io**，也不提供 semver
   compaction checkpoint 还会在实现自定义的
   `details.tackRetainedTailSourceIds` 中记录每条消息的源条目 id，
   因此 compaction 之后的编辑仍能作用于已经物化的保留尾部。
+- 上游 v3 的 `usage` 条目（`kind`/`provider`/`model`/`usage`/可选 `note`）
+  用于记录不进入模型可见 transcript 的模型消耗。它们会被显式保留，并计入
+  session totals、导出与 `tack stats`。v4 写入路径把条目存为
+  `customType: "usage"`，并在同一事务中提交 usage ledger 行（归属信息放在
+  `details`）；v3→v4 迁移也把它计入导入总用量。内建 subagent 还写入
+  `childSession: {sessionId, entryId}`，使跨 session 统计只跳过已经计入父
+  session 的那条 assistant 消息；未成功记录的 child turn、内部调用和插件用量
+  仍然保留计费。迁移后的 v4 message entry 还保留原始 id 作为可选 `legacyId`，
+  因此 v3 id 重新生成后仍能正确去重。
+  无需改变格式版本，这些条目永远不会进入 LLM 上下文。
 - assistant 的 `toolCall` 内容块可以携带可选的 `argumentsError` 字符串，
   表示 provider 的最终参数不是合法 JSON object。该字段记录解析原因和原始文本，
   此时 `arguments` 为 `{}`。它是旧版与 v4 消息载荷中的只增、上游兼容字段：
@@ -222,18 +232,20 @@ ACP 侧的破坏性变更只通过上游 crate 升级进入，会在 CHANGELOG �
   TS/Python SDK 类型由 `cargo run -p xtask -- codegen` 从它生成，
   CI 做新鲜度检查）。
 - **版本握手**：宿主在 `initialize` 中发送 semver
-  `protocolVersion`（"3.2.0"）；兼容要求 major 版本相同且对端
+  `protocolVersion`（"3.3.0"）；兼容要求 major 版本相同且对端
   minor 不超过宿主（`crates/tack-ext/src/v3/mod.rs`）。v3.1 新增可选
   `transformContextWithSystem` 能力：普通 `transformContext` 先转换不含
   system 的投影，随后 full-system handler 接收完整 transcript 并决定最终
   prompt/tools，包括删除它们。v3.2 新增 `session/appendEntry`：TUI、JSON
   print 与 RPC 持久化 custom entry，后两者以确定的生命周期顺序输出
   `entry_appended`。session 生命周期也可将 `events/lifecycle` 用作完成
-  请求；v3.1 对端保留通知回退。
+  请求；v3.1 对端保留通知回退。v3.3 新增 `session/appendUsage`：把带
+  provider/model 归属的用量持久化在 LLM 上下文之外，并遵循同样的
+  `entry_appended` 生命周期保证。
 - v1/v2 NDJSON 协议（`{"type":"request|response|event"}`）已在 v3
   版本中**移除**：宿主不再说它，且生命周期面被刻意收缩
-  （`session/*` 只剩 `session/get`、`session/sendUserMessage` 与
-  `session/appendEntry`；插件注册的快捷键与 `ui.set_status` 被移除；生命周期事件名改为
+  （`session/*` 只剩 `session/get`、`session/sendUserMessage`、
+  `session/appendEntry` 与 `session/appendUsage`；插件注册的快捷键与 `ui.set_status` 被移除；生命周期事件名改为
   camelCase）。
 - 锁文件：`extensions-lock.json` v1 在读取时于内存中升级（裸名键
   变为 `name@user`、`store: false`），并在下一次安装/升级时改写为

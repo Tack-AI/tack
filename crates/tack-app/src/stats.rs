@@ -149,6 +149,9 @@ pub struct UsageRecord {
     pub provider: String,
     pub model: String,
     pub tokens: TokenTotals,
+    /// Assistant entry id for message-embedded usage. External usage entries
+    /// with the same identity supersede it instead of double-charging.
+    pub assistant_entry_id: Option<String>,
     /// Cost recorded in the entry at runtime (used for `internal` records,
     /// which carry no model identity to price against the catalog).
     pub stored_cost: Option<f64>,
@@ -169,9 +172,16 @@ pub enum ScanSource {
 #[derive(Clone, Debug, Default)]
 pub struct SessionScan {
     pub had_header: bool,
+    /// Session id used for child-usage deduplication.
+    pub session_id: Option<String>,
+    /// (session id, entry id) pairs already accounted by a parent usage entry.
+    pub child_usage_attributions: HashSet<(String, String)>,
     /// Day of every `message` entry (None = unparsable timestamp).
     pub message_days: Vec<Option<NaiveDate>>,
     pub usages: Vec<UsageRecord>,
+    /// Per-entry candidates for a v3-import adjustment ledger. Cross-session
+    /// attribution is resolved only after every session has been scanned.
+    imported_message_usages: Option<Vec<UsageRecord>>,
     /// Encrypted lines skipped because no key could decrypt them.
     pub encrypted_lines: usize,
     pub corrupt_lines: usize,
@@ -272,7 +282,10 @@ fn fold_entry_value(v: &Value, scan: &mut SessionScan) {
         return;
     };
     match entry_type {
-        "session" => scan.had_header = true,
+        "session" => {
+            scan.had_header = true;
+            scan.session_id = v.get("id").and_then(Value::as_str).map(str::to_string);
+        }
         "message" => {
             let day = entry_day(v);
             scan.message_days.push(day);
@@ -306,6 +319,34 @@ fn fold_entry_value(v: &Value, scan: &mut SessionScan) {
                 tokens: tokens_from_value(usage),
                 stored_cost: stored_cost(usage),
                 internal: false,
+                assistant_entry_id: v.get("id").and_then(Value::as_str).map(str::to_string),
+            });
+        }
+        "usage" => {
+            let Some(usage) = v.get("usage") else { return };
+            if let (Some(session_id), Some(entry_id)) = (
+                v.pointer("/childSession/sessionId").and_then(Value::as_str),
+                v.pointer("/childSession/entryId").and_then(Value::as_str),
+            ) {
+                scan.child_usage_attributions
+                    .insert((session_id.to_string(), entry_id.to_string()));
+            }
+            scan.usages.push(UsageRecord {
+                day: entry_day(v),
+                provider: v
+                    .get("provider")
+                    .and_then(Value::as_str)
+                    .unwrap_or("(unknown)")
+                    .to_string(),
+                model: v
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .unwrap_or("(unknown)")
+                    .to_string(),
+                tokens: tokens_from_value(usage),
+                stored_cost: stored_cost(usage),
+                internal: false,
+                assistant_entry_id: None,
             });
         }
         // LLM calls without a model identity: group under "(internal)".
@@ -322,6 +363,7 @@ fn fold_entry_value(v: &Value, scan: &mut SessionScan) {
                 tokens: tokens_from_value(usage),
                 stored_cost: stored_cost(usage),
                 internal: true,
+                assistant_entry_id: None,
             });
         }
         _ => {}
@@ -380,7 +422,9 @@ pub fn scan_jsonl_file(path: &Path) -> std::io::Result<SessionScan> {
 fn fold_v4_scan(v4: tack_session::V4FileScan, scan: &mut SessionScan) {
     use tack_session::SessionEntry;
     scan.had_header = true;
+    scan.session_id = Some(v4.header.id.clone());
     let header_day = parse_day_str(&tack_session::millis_to_iso(v4.header.created_at));
+    let mut assistant_entry_ids = HashSet::new();
     // Attribution maps: entry id → (provider, model) for assistant turns,
     // entry id → day.
     let mut entry_models: std::collections::HashMap<String, (String, String)> =
@@ -399,11 +443,45 @@ fn fold_v4_scan(v4: tack_session::V4FileScan, scan: &mut SessionScan) {
             scan.message_days.push(day);
             entry_days.insert(id.clone(), day);
             if let tack_agent_core::AgentMessage::Assistant(a) = message {
+                assistant_entry_ids.insert(id.clone());
                 entry_models.insert(id.clone(), (a.provider.clone(), a.model.clone()));
             }
+        } else if let SessionEntry::Usage {
+            id,
+            timestamp,
+            provider,
+            model,
+            child_session,
+            ..
+        } = entry
+        {
+            if let Some(child) = child_session {
+                scan.child_usage_attributions
+                    .insert((child.session_id.clone(), child.entry_id.clone()));
+            }
+            entry_days.insert(id.clone(), parse_day_str(timestamp));
+            entry_models.insert(id.clone(), (provider.clone(), model.clone()));
         }
     }
     if !v4.usage_rows.is_empty() {
+        if v4.usage_rows.iter().all(|row| row.adjustment) {
+            // A v3-import adjustment has no per-assistant attribution. Keep
+            // reconstructed usage as a candidate, but do not select it until
+            // scan_agent_dir has collected attributions from parent sessions.
+            // Without a link, the ledger remains authoritative.
+            let mut reconstructed = SessionScan::default();
+            for entry in &v4.entries {
+                if let Ok(mut value) = serde_json::to_value(entry) {
+                    if let Some(legacy_id) = v4.legacy_entry_ids.get(entry.id()) {
+                        value["id"] = serde_json::Value::String(legacy_id.clone());
+                    }
+                    fold_entry_value(&value, &mut reconstructed);
+                }
+            }
+            if !reconstructed.usages.is_empty() {
+                scan.imported_message_usages = Some(reconstructed.usages);
+            }
+        }
         for row in &v4.usage_rows {
             let usage = serde_json::to_value(&row.usage).unwrap_or(Value::Null);
             let (provider, model, internal) =
@@ -431,6 +509,16 @@ fn fold_v4_scan(v4: tack_session::V4FileScan, scan: &mut SessionScan) {
                 tokens: tokens_from_value(&usage),
                 stored_cost: stored_cost(&usage),
                 internal,
+                assistant_entry_id: row
+                    .entry_id
+                    .as_ref()
+                    .filter(|id| assistant_entry_ids.contains(*id))
+                    .map(|id| {
+                        v4.legacy_entry_ids
+                            .get(id)
+                            .cloned()
+                            .unwrap_or_else(|| id.clone())
+                    }),
             });
         }
         return;
@@ -448,12 +536,19 @@ fn fold_v4_scan(v4: tack_session::V4FileScan, scan: &mut SessionScan) {
 fn fold_sqlite_lines(lines: Vec<tack_session::SessionLine>, scan: &mut SessionScan) {
     use tack_session::SessionEntry;
     for line in lines {
+        if let tack_session::SessionLine::Header(header) = &line {
+            scan.session_id = Some(header.id.clone());
+            continue;
+        }
         let tack_session::SessionLine::Entry(entry) = line else {
             continue;
         };
         match entry {
             SessionEntry::Message {
-                timestamp, message, ..
+                id,
+                timestamp,
+                message,
+                ..
             } => {
                 let day = parse_day_str(&timestamp);
                 scan.message_days.push(day);
@@ -471,6 +566,7 @@ fn fold_sqlite_lines(lines: Vec<tack_session::SessionLine>, scan: &mut SessionSc
                         tokens: TokenTotals::from_usage(&a.usage),
                         stored_cost: Some(a.usage.cost.total),
                         internal: false,
+                        assistant_entry_id: Some(id),
                     });
                 }
             }
@@ -486,6 +582,7 @@ fn fold_sqlite_lines(lines: Vec<tack_session::SessionLine>, scan: &mut SessionSc
                     tokens: TokenTotals::from_usage(&u),
                     stored_cost: Some(u.cost.total),
                     internal: true,
+                    assistant_entry_id: None,
                 });
             }
             SessionEntry::BranchSummary {
@@ -500,6 +597,29 @@ fn fold_sqlite_lines(lines: Vec<tack_session::SessionLine>, scan: &mut SessionSc
                     tokens: TokenTotals::from_usage(&u),
                     stored_cost: Some(u.cost.total),
                     internal: true,
+                    assistant_entry_id: None,
+                });
+            }
+            SessionEntry::Usage {
+                timestamp,
+                provider,
+                model,
+                usage,
+                child_session,
+                ..
+            } => {
+                if let Some(child) = child_session {
+                    scan.child_usage_attributions
+                        .insert((child.session_id.clone(), child.entry_id.clone()));
+                }
+                scan.usages.push(UsageRecord {
+                    day: parse_day_str(&timestamp),
+                    provider,
+                    model,
+                    tokens: TokenTotals::from_usage(&usage),
+                    stored_cost: Some(usage.cost.total),
+                    internal: false,
+                    assistant_entry_id: None,
                 });
             }
             _ => {}
@@ -599,6 +719,33 @@ pub fn scan_agent_dir(agent_dir: &Path, project: Option<&Path>) -> ScanOutcome {
         }
         out.project_dirs += 1;
         scan_project_dir(dir, &mut out);
+    }
+    // A parent usage entry supersedes only the exact child assistant entry
+    // it names. Unrecorded child turns, compaction, branch summaries and
+    // plugin usage records remain billable even when a sibling is linked.
+    let attributed: HashSet<(String, String)> = out
+        .scans
+        .iter()
+        .flat_map(|scan| scan.child_usage_attributions.iter().cloned())
+        .collect();
+    for scan in &mut out.scans {
+        let Some(session_id) = scan.session_id.as_ref() else {
+            continue;
+        };
+        if let Some(reconstructed) = scan.imported_message_usages.take()
+            && reconstructed.iter().any(|record| {
+                record.assistant_entry_id.as_ref().is_some_and(|entry_id| {
+                    attributed.contains(&(session_id.clone(), entry_id.clone()))
+                })
+            })
+        {
+            scan.usages = reconstructed;
+        }
+        scan.usages.retain(|record| {
+            !record.assistant_entry_id.as_ref().is_some_and(|entry_id| {
+                attributed.contains(&(session_id.clone(), entry_id.clone()))
+            })
+        });
     }
     out
 }
@@ -1187,6 +1334,7 @@ mod tests {
             tokens,
             stored_cost: None,
             internal,
+            assistant_entry_id: None,
         }
     }
 
@@ -1457,6 +1605,7 @@ mod tests {
                 tokens: tokens(1, 1, 0, 0, 0),
                 stored_cost: None,
                 internal: false,
+                assistant_entry_id: None,
             });
         }
         let outcome = ScanOutcome {
@@ -1489,6 +1638,7 @@ mod tests {
             // Aborted assistant turn: counts as a message, not as usage.
             "{\"type\":\"message\",\"id\":\"m2\",\"parentId\":\"m1\",\"timestamp\":\"2026-08-30T01:01:00Z\",\"message\":{\"role\":\"assistant\",\"content\":[],\"api\":\"anthropic-messages\",\"provider\":\"anthropic\",\"model\":\"claude-test\",\"usage\":{\"input\":9,\"output\":9,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":18,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"aborted\",\"timestamp\":3}}\n",
             "{\"type\":\"compaction\",\"id\":\"c1\",\"parentId\":\"m2\",\"timestamp\":\"2026-08-30T02:00:00Z\",\"summary\":\"s\",\"firstKeptEntryId\":\"m1\",\"tokensBefore\":5000,\"usage\":{\"input\":500,\"output\":100,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":600,\"cost\":{\"input\":0.0015,\"output\":0.0015,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0.003}}}\n",
+            "{\"type\":\"usage\",\"id\":\"u1\",\"parentId\":\"c1\",\"timestamp\":\"2026-08-30T02:30:00Z\",\"kind\":\"subagent\",\"provider\":\"openai\",\"model\":\"child-model\",\"usage\":{\"input\":40,\"output\":10,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":50,\"cost\":{\"input\":0.1,\"output\":0.2,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0.5}}}\n",
             // Encrypted line without a key: skipped + counted.
             "tack-enc:v1:QUFBQUFBQUFBQUFBQUFBQUFBQUE=\n",
             // Corrupt lines: skipped + counted.
@@ -1511,13 +1661,13 @@ mod tests {
         let report = aggregate(&outcome, &pricing(), None, None, 30, day("2026-08-31"));
         assert_eq!(report.sessions, 1);
         assert_eq!(report.messages, 3);
-        assert_eq!(report.assistant_calls, 1, "aborted turn excluded");
-        assert_eq!(report.tokens.input, 1500);
-        assert_eq!(report.tokens.output, 300);
+        assert_eq!(report.assistant_calls, 2, "aborted turn excluded");
+        assert_eq!(report.tokens.input, 1540);
+        assert_eq!(report.tokens.output, 310);
         assert_eq!(report.tokens.cache_read, 300);
         assert_eq!(report.tokens.cache_write, 50);
         assert_eq!(report.tokens.thinking, 25);
-        assert_eq!(report.tokens.total, 1550 + 600);
+        assert_eq!(report.tokens.total, 1550 + 600 + 50);
         assert_eq!(report.skipped.encrypted_lines, 1);
         assert_eq!(report.skipped.corrupt_lines, 2);
         let internal = report
@@ -1526,6 +1676,19 @@ mod tests {
             .find(|m| m.provider == INTERNAL_PROVIDER)
             .unwrap();
         assert_eq!(internal.cost_usd, Some(0.003));
+        let child = report
+            .models
+            .iter()
+            .find(|m| m.provider == "openai" && m.model == "child-model")
+            .expect("external usage keeps its own provider/model bucket");
+        assert_eq!(child.calls, 1);
+        assert_eq!(child.tokens.input, 40);
+        assert_eq!(child.cost_usd, None, "unknown catalog models stay unpriced");
+        assert!(
+            report
+                .unpriced_models
+                .contains(&"openai/child-model".to_string())
+        );
     }
 
     #[test]
@@ -1568,16 +1731,31 @@ mod tests {
         let agent_dir = tmp.path().join("agent");
         let session_dir = agent_dir.join("sessions/--proj--");
         std::fs::create_dir_all(&session_dir).unwrap();
-        let manager = tack_session::SessionManager::create_with_backend(
+        let mut manager = tack_session::SessionManager::create_with_backend(
             tmp.path(),
             Some(session_dir.clone()),
             tack_session::SessionBackend::Sqlite,
         )
         .unwrap();
+        let mut usage = tack_ai::Usage::zero();
+        usage.input = 31;
+        usage.output = 9;
+        usage.total_tokens = 40;
+        usage.cost.total = 0.4;
+        manager
+            .append_usage("subagent", "openai", "child-sqlite", usage, None)
+            .unwrap();
         drop(manager);
 
         let outcome = scan_agent_dir(&agent_dir, None);
         assert_eq!(outcome.skipped.sqlite_sessions_included, 1);
+        assert_eq!(outcome.scans[0].usages.len(), 1);
+        let recorded = &outcome.scans[0].usages[0];
+        assert_eq!(recorded.provider, "openai");
+        assert_eq!(recorded.model, "child-sqlite");
+        assert_eq!(recorded.tokens.input, 31);
+        assert_eq!(recorded.tokens.total, 40);
+        assert_eq!(recorded.stored_cost, Some(0.4));
         assert_eq!(outcome.scans.len(), 1);
         assert_eq!(outcome.scans[0].source, ScanSource::Sqlite);
         assert!(outcome.scans[0].had_header);
@@ -1653,6 +1831,78 @@ mod tests {
         assert!(text.contains("2 encrypted entries skipped"), "{text}");
         assert!(text.contains("1 corrupt line(s) skipped"), "{text}");
     }
+    #[test]
+    fn parent_usage_dedups_only_the_attributed_child_message() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sessions = tmp.path().join("sessions").join("project");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let header = |id: &str| {
+            format!(
+                "{{\"type\":\"session\",\"version\":3,\"id\":\"{id}\",\"timestamp\":\"2026-08-30T02:00:00Z\",\"cwd\":\"/tmp/work\"}}\n"
+            )
+        };
+        let assistant = |id: &str, tokens: u64| {
+            format!(
+                "{{\"type\":\"message\",\"id\":\"{id}\",\"parentId\":null,\"timestamp\":\"2026-08-30T02:00:01Z\",\"message\":{{\"role\":\"assistant\",\"content\":[],\"api\":\"openai-completions\",\"provider\":\"openai\",\"model\":\"child-model\",\"usage\":{{\"input\":{tokens},\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":{tokens},\"cost\":{{\"input\":0.0,\"output\":0.0,\"cacheRead\":0.0,\"cacheWrite\":0.0,\"total\":0.0}}}},\"stopReason\":\"stop\",\"timestamp\":1}}}}\n"
+            )
+        };
+        std::fs::write(
+            sessions.join("child.jsonl"),
+            format!(
+                "{}{}{}",
+                header("child-id"),
+                assistant("child-m1", 700),
+                assistant("child-m2", 50),
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            sessions.join("parent.jsonl"),
+            format!(
+                "{}{{\"type\":\"usage\",\"id\":\"parent-usage\",\"parentId\":null,\"timestamp\":\"2026-08-30T02:00:02Z\",\"kind\":\"subagent\",\"provider\":\"openai\",\"model\":\"child-model\",\"usage\":{{\"input\":700,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":700,\"cost\":{{\"input\":0.0,\"output\":0.0,\"cacheRead\":0.0,\"cacheWrite\":0.0,\"total\":0.0}}}},\"childSession\":{{\"sessionId\":\"child-id\",\"entryId\":\"child-m1\"}}}}\n",
+                header("parent-id"),
+            ),
+        )
+        .unwrap();
+        let outcome = scan_agent_dir(tmp.path(), None);
+        assert_eq!(outcome.scans.len(), 2);
+        let records = outcome
+            .scans
+            .iter()
+            .flat_map(|scan| scan.usages.iter())
+            .collect::<Vec<_>>();
+        assert_eq!(records.len(), 2, "{records:?}");
+        assert_eq!(
+            records
+                .iter()
+                .map(|record| record.tokens.input)
+                .sum::<u64>(),
+            750
+        );
+        assert!(
+            records
+                .iter()
+                .any(|record| record.assistant_entry_id.as_deref() == Some("child-m2"))
+        );
+
+        // Migrating only the child must preserve the same accounting: its
+        // remapped assistant id is also remapped in the parent's usage entry.
+        let _ = tack_session::v4::V4Store::open(&sessions.join("child.jsonl")).unwrap();
+        let migrated = scan_agent_dir(tmp.path(), None);
+        let records = migrated
+            .scans
+            .iter()
+            .flat_map(|scan| scan.usages.iter())
+            .collect::<Vec<_>>();
+        assert_eq!(records.len(), 2, "{records:?}");
+        assert_eq!(
+            records
+                .iter()
+                .map(|record| record.tokens.input)
+                .sum::<u64>(),
+            750
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1715,6 +1965,35 @@ mod v4_tests {
         assert_eq!(scan.usages.len(), 1, "{:?}", scan.usages);
         assert_eq!(scan.usages[0].tokens.input, 1000);
         assert_eq!(scan.usages[0].provider, "anthropic");
+    }
+
+    #[test]
+    fn v4_external_usage_uses_its_model_identity_without_double_counting() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager =
+            tack_session::SessionManager::create(dir.path(), Some(dir.path().join("sessions")))
+                .unwrap();
+        let path = manager.session_file().unwrap().to_path_buf();
+        let mut usage = tack_ai::Usage::zero();
+        usage.input = 19;
+        usage.output = 5;
+        usage.cache_read = 4;
+        usage.total_tokens = 28;
+        usage.cost.total = 0.28;
+        manager
+            .append_usage("subagent", "openai", "child-v4", usage, None)
+            .unwrap();
+        drop(manager);
+
+        let scan = scan_jsonl_file(&path).unwrap();
+        assert_eq!(scan.usages.len(), 1, "{:?}", scan.usages);
+        let recorded = &scan.usages[0];
+        assert_eq!(recorded.provider, "openai");
+        assert_eq!(recorded.model, "child-v4");
+        assert!(!recorded.internal);
+        assert_eq!(recorded.tokens.input, 19);
+        assert_eq!(recorded.tokens.total, 28);
+        assert_eq!(recorded.stored_cost, Some(0.28));
     }
 
     #[test]

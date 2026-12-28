@@ -208,15 +208,17 @@ pub async fn probe_llama_cpp(host: &str) -> Option<Vec<Model>> {
     let body = get_json(&url).await?;
     let list: OpenAiModelList = serde_json::from_str(&body).ok()?;
     let host = host.trim_end_matches('/').to_string();
+    let previous = crate::providers::builtin_models(LLAMA_CPP);
     let mut models = futures_util::future::join_all(list.data.into_iter().map(|entry| {
         let host = host.clone();
+        let previous = previous.clone();
         async move {
             let mut model = local_model(LLAMA_CPP, entry.id.clone(), entry.id.clone());
-            if entry
+            let loaded = entry
                 .status
                 .as_ref()
-                .is_some_and(|status| status.value == "loaded")
-            {
+                .is_some_and(|status| status.value == "loaded");
+            if loaded {
                 let props_url =
                     reqwest::Url::parse(&format!("{host}/props"))
                         .ok()
@@ -231,6 +233,15 @@ pub async fn probe_llama_cpp(host: &str) -> Option<Vec<Model>> {
                     && let Ok(props) = serde_json::from_str::<LlamaServerProps>(&body)
                 {
                     apply_llama_chat_template(&mut model, &props);
+                }
+            } else if let Some(previous) = previous.iter().find(|previous| previous.id == model.id)
+            {
+                // Sleeping/unloaded models must not lose the capabilities
+                // discovered while they were running.
+                model.reasoning = previous.reasoning;
+                model.thinking_level_map = previous.thinking_level_map.clone();
+                if previous.reasoning {
+                    model.compat = previous.compat.clone();
                 }
             }
             model
@@ -282,9 +293,65 @@ struct LlamaModelStatus {
 struct LlamaServerProps {
     #[serde(default)]
     chat_template: Option<String>,
+    #[serde(default)]
+    chat_template_caps: Option<LlamaChatTemplateCaps>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct LlamaChatTemplateCaps {
+    #[serde(default)]
+    reasoning_effort_levels: Vec<String>,
 }
 
 fn apply_llama_chat_template(model: &mut Model, props: &LlamaServerProps) {
+    const EFFORT_LEVELS: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"];
+    let levels = props
+        .chat_template_caps
+        .as_ref()
+        .map(|caps| caps.reasoning_effort_levels.as_slice())
+        .unwrap_or_default();
+    if EFFORT_LEVELS
+        .iter()
+        .any(|level| levels.iter().any(|offered| offered == level))
+    {
+        let mut map = BTreeMap::new();
+        if levels.iter().any(|level| level == "none") {
+            map.insert("off".into(), Some("none".into()));
+        }
+        for level in EFFORT_LEVELS {
+            map.insert(
+                level.to_string(),
+                levels
+                    .iter()
+                    .any(|offered| offered == level)
+                    .then(|| level.to_string()),
+            );
+        }
+        model.reasoning = true;
+        model.thinking_level_map = Some(map);
+        if let Some(compat) = model
+            .compat
+            .as_mut()
+            .and_then(|value| value.as_object_mut())
+        {
+            compat.insert(
+                "supportsReasoningEffort".into(),
+                serde_json::Value::Bool(false),
+            );
+            compat.insert(
+                "thinkingFormat".into(),
+                serde_json::Value::String("chat-template".into()),
+            );
+            compat.insert(
+                "chatTemplateKwargs".into(),
+                serde_json::json!({
+                    "enable_thinking": { "$var": "thinking.enabled" },
+                    "reasoning_effort": { "$var": "thinking.effort" },
+                }),
+            );
+        }
+        return;
+    }
     if !props
         .chat_template
         .as_deref()
@@ -300,6 +367,7 @@ fn apply_llama_chat_template(model: &mut Model, props: &LlamaServerProps) {
         ("medium".into(), Some("medium".into())),
         ("high".into(), None),
         ("xhigh".into(), None),
+        ("max".into(), None),
     ]));
     if let Some(compat) = model
         .compat
@@ -315,6 +383,8 @@ fn apply_llama_chat_template(model: &mut Model, props: &LlamaServerProps) {
 
 fn local_model(provider: &str, id: String, name: String) -> Model {
     Model {
+        rank: None,
+        label: None,
         id,
         name,
         api: "openai-completions".to_string(),
@@ -496,5 +566,51 @@ mod tests {
         assert_eq!(models[1].id, "models/ggml-model.gguf");
         assert_eq!(models[1].provider, "llama.cpp");
         assert!(parse_openai_models("{} garbage", LLAMA_CPP).is_none());
+    }
+
+    #[test]
+    fn llama_template_effort_levels_drive_thinking_and_kwargs() {
+        let mut model = local_model(LLAMA_CPP, "qwen".into(), "qwen".into());
+        let props: LlamaServerProps = serde_json::from_str(
+            r#"{"chat_template_caps":{"reasoning_effort_levels":["none","low","medium","xhigh"]}}"#,
+        )
+        .unwrap();
+        apply_llama_chat_template(&mut model, &props);
+        let map = model.thinking_level_map.as_ref().unwrap();
+        assert!(model.reasoning);
+        assert_eq!(map["off"], Some("none".into()));
+        assert_eq!(map["low"], Some("low".into()));
+        assert_eq!(map["medium"], Some("medium".into()));
+        assert_eq!(map["xhigh"], Some("xhigh".into()));
+        assert_eq!(map["high"], None);
+        assert_eq!(map["max"], None);
+        let compat = model.compat.as_ref().unwrap();
+        assert_eq!(compat["supportsReasoningEffort"], false);
+        assert_eq!(compat["thinkingFormat"], "chat-template");
+        assert_eq!(
+            compat["chatTemplateKwargs"]["enable_thinking"]["$var"],
+            "thinking.enabled"
+        );
+        assert_eq!(
+            compat["chatTemplateKwargs"]["reasoning_effort"]["$var"],
+            "thinking.effort"
+        );
+    }
+
+    #[test]
+    fn llama_effort_map_leaves_off_unmapped_without_none() {
+        let mut model = local_model(LLAMA_CPP, "qwen".into(), "qwen".into());
+        let props: LlamaServerProps = serde_json::from_str(
+            r#"{"chat_template_caps":{"reasoning_effort_levels":["low","medium"]}}"#,
+        )
+        .unwrap();
+        apply_llama_chat_template(&mut model, &props);
+        assert!(
+            !model
+                .thinking_level_map
+                .as_ref()
+                .unwrap()
+                .contains_key("off")
+        );
     }
 }

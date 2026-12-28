@@ -2,6 +2,9 @@
 //! Port of tack-tui's `markdown.ts` rendering semantics (headings, code blocks,
 //! lists, quotes, tables, links); mermaid fences render via an optional hook.
 
+use std::hash::{Hash, Hasher};
+use std::path::{Component as PathComponent, Path, PathBuf};
+
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 
 use crate::component::Component;
@@ -67,19 +70,66 @@ impl MarkdownTheme {
     }
 }
 
-/// Markdown renderer component.
-#[derive(Debug)]
-pub struct Markdown {
-    text: String,
-    pub theme: MarkdownTheme,
-    cache: Option<(u16, Vec<Line>)>,
+/// Link behavior for Markdown rendering. This stays separate from
+/// [`MarkdownTheme`], so themes remain cheap `Copy` values while callers can
+/// provide the session cwd and terminal capabilities.
+#[derive(Clone, Copy, Debug)]
+pub struct MarkdownOptions<'a> {
+    /// Resolve relative file links against this local session directory.
+    /// `None` keeps only explicitly openable URL schemes, matching the TUI
+    /// library's upstream default.
+    pub cwd: Option<&'a Path>,
+    /// Emit OSC 8 hyperlinks when the terminal supports them.
+    pub hyperlinks: bool,
+    /// Print targets after clickable links too (TS markdown.showLinkUrls).
+    pub show_link_urls: bool,
 }
 
-impl Markdown {
+impl Default for MarkdownOptions<'_> {
+    fn default() -> Self {
+        Self {
+            cwd: None,
+            hyperlinks: crate::terminal::Capabilities::detect().hyperlinks,
+            show_link_urls: false,
+        }
+    }
+}
+
+impl MarkdownOptions<'_> {
+    /// Identity used by incremental render caches. Filesystem existence is
+    /// deliberately checked again only when a render is otherwise needed.
+    pub fn cache_key(&self) -> u64 {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.cwd.hash(&mut hasher);
+        self.hyperlinks.hash(&mut hasher);
+        self.show_link_urls.hash(&mut hasher);
+        hasher.finish()
+    }
+}
+
+/// Markdown renderer component.
+#[derive(Debug)]
+pub struct Markdown<'a> {
+    text: String,
+    pub theme: MarkdownTheme,
+    options: MarkdownOptions<'a>,
+    cache: Option<(u16, u64, Vec<Line>)>,
+}
+
+impl<'a> Markdown<'a> {
     pub fn new(text: impl Into<String>, theme: MarkdownTheme) -> Self {
+        Self::new_with_options(text, theme, MarkdownOptions::default())
+    }
+
+    pub fn new_with_options(
+        text: impl Into<String>,
+        theme: MarkdownTheme,
+        options: MarkdownOptions<'a>,
+    ) -> Self {
         Markdown {
             text: text.into(),
             theme,
+            options,
             cache: None,
         }
     }
@@ -88,23 +138,338 @@ impl Markdown {
         self.text = text.into();
         self.invalidate();
     }
+
+    pub fn set_options(&mut self, options: MarkdownOptions<'a>) {
+        self.options = options;
+        self.invalidate();
+    }
 }
 
-impl Component for Markdown {
+impl Component for Markdown<'_> {
     fn render(&mut self, width: u16) -> Vec<Line> {
-        if let Some((w, ref lines)) = self.cache
+        let options_key = self.options.cache_key();
+        if let Some((w, key, ref lines)) = self.cache
             && w == width
+            && key == options_key
         {
             return lines.clone();
         }
-        let lines = render_markdown(&self.text, width as usize, &self.theme);
-        self.cache = Some((width, lines.clone()));
+        let lines = render_markdown_with_options(
+            &self.text,
+            width as usize,
+            &self.theme,
+            self.options,
+            None,
+        );
+        self.cache = Some((width, options_key, lines.clone()));
         lines
     }
 
     fn invalidate(&mut self) {
         self.cache = None;
     }
+}
+
+/// URL a terminal can open for a Markdown href, resolving file paths against
+/// the session cwd. Line/column suffixes commonly emitted by agents are not
+/// part of the filesystem name and are removed before the existence check.
+///
+/// Generated file URLs are host-less URLs for the local TUI filesystem only.
+/// Remote sessions must not reinterpret a remote cwd as a local file host.
+pub fn resolve_link_url(href: &str, cwd: &Path) -> Option<String> {
+    if is_openable_url(href) {
+        return terminal_safe_url(href).then(|| href.to_string());
+    }
+    let file_path = strip_line_suffix(href);
+    if file_path.is_empty() {
+        return None;
+    }
+    let file_path = expand_tilde(file_path);
+    let absolute = if file_path.is_absolute() {
+        file_path
+    } else {
+        let base = if cwd.is_absolute() {
+            cwd.to_path_buf()
+        } else {
+            std::env::current_dir().ok()?.join(cwd)
+        };
+        base.join(file_path)
+    };
+    let absolute = normalize_path(&absolute);
+    absolute.exists().then(|| path_to_file_url(&absolute))
+}
+
+fn default_link_url(href: &str, options: MarkdownOptions<'_>) -> Option<String> {
+    if is_openable_url(href) {
+        terminal_safe_url(href).then(|| href.to_string())
+    } else {
+        options.cwd.and_then(|cwd| resolve_link_url(href, cwd))
+    }
+}
+
+fn is_openable_url(href: &str) -> bool {
+    let Some((scheme, _)) = href.split_once(':') else {
+        return false;
+    };
+    ["http", "https", "mailto", "file"]
+        .iter()
+        .any(|candidate| scheme.eq_ignore_ascii_case(candidate))
+}
+
+fn terminal_safe_url(url: &str) -> bool {
+    !url.chars().any(char::is_control)
+}
+
+fn strip_line_suffix(href: &str) -> &str {
+    if let Some(index) = href.rfind("#L")
+        && valid_line_range(&href[index + 2..])
+    {
+        return &href[..index];
+    }
+    let Some((base, first)) = href.rsplit_once(':') else {
+        return href;
+    };
+    if first.is_empty() || !first.bytes().all(|b| b.is_ascii_digit()) {
+        return href;
+    }
+    if let Some((base, second)) = base.rsplit_once(':')
+        && !second.is_empty()
+        && second.bytes().all(|b| b.is_ascii_digit())
+    {
+        return base;
+    }
+    base
+}
+
+fn valid_line_range(suffix: &str) -> bool {
+    let (line, range) = suffix
+        .split_once('-')
+        .map_or((suffix, None), |(line, end)| (line, Some(end)));
+    let digits = |value: &str| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit());
+    digits(line) && range.is_none_or(|end| digits(end.strip_prefix('L').unwrap_or(end)))
+}
+
+fn expand_tilde(path: &str) -> PathBuf {
+    let home = || {
+        #[cfg(windows)]
+        {
+            std::env::var_os("USERPROFILE").map(PathBuf::from)
+        }
+        #[cfg(not(windows))]
+        {
+            std::env::var_os("HOME").map(PathBuf::from)
+        }
+    };
+    if path == "~" {
+        return home().unwrap_or_else(|| PathBuf::from(path));
+    }
+    let rest = path.strip_prefix("~/");
+    #[cfg(windows)]
+    let rest = rest.or_else(|| path.strip_prefix("~\\"));
+    if let Some(rest) = rest
+        && let Some(home) = home()
+    {
+        return home.join(rest);
+    }
+    PathBuf::from(path)
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            PathComponent::CurDir => {}
+            PathComponent::ParentDir => {
+                normalized.pop();
+            }
+            _ => normalized.push(component.as_os_str()),
+        }
+    }
+    normalized
+}
+
+#[cfg(unix)]
+fn file_url_path_bytes(path: &Path) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    path.as_os_str().as_bytes().to_vec()
+}
+
+#[cfg(not(unix))]
+fn file_url_path_bytes(path: &Path) -> Vec<u8> {
+    path.to_string_lossy().replace('\\', "/").into_bytes()
+}
+
+fn path_to_file_url(path: &Path) -> String {
+    let path = file_url_path_bytes(path);
+    // A Windows UNC path already carries its host; do not turn it into a
+    // host-less local path with extra slashes.
+    let unc = cfg!(windows) && path.starts_with(b"//");
+    let mut url = if unc {
+        String::from("file:")
+    } else {
+        String::from("file://")
+    };
+    if !unc && !path.starts_with(b"/") {
+        url.push('/');
+    }
+    for byte in path {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' | b':' => {
+                url.push(byte as char)
+            }
+            _ => {
+                use std::fmt::Write as _;
+                let _ = write!(url, "%{byte:02X}");
+            }
+        }
+    }
+    url
+}
+
+fn bare_url_start(text: &str) -> Option<usize> {
+    text.char_indices()
+        .find(|(index, _)| {
+            let rest = &text[*index..];
+            if !rest.starts_with("http://") && !rest.starts_with("https://") {
+                return false;
+            }
+            text[..*index].chars().next_back().is_none_or(|previous| {
+                previous.is_whitespace()
+                    || "([{<'\"，。、！？：；「」【】（）《》".contains(previous)
+            })
+        })
+        .map(|(index, _)| index)
+}
+
+fn bare_url_end(text: &str) -> usize {
+    let mut end = text.len();
+    for (index, c) in text.char_indices() {
+        if c.is_whitespace()
+            || matches!(
+                c,
+                '<' | '>'
+                    | '"'
+                    | '\''
+                    | '，'
+                    | '。'
+                    | '、'
+                    | '！'
+                    | '？'
+                    | '：'
+                    | '；'
+                    | '「'
+                    | '」'
+                    | '【'
+                    | '】'
+                    | '（'
+                    | '）'
+                    | '《'
+                    | '》'
+                    | '〈'
+                    | '〉'
+            )
+        {
+            end = index;
+            break;
+        }
+    }
+    while end > 0 {
+        let c = text[..end].chars().next_back().expect("nonempty url");
+        let trim = matches!(c, '.' | ',' | '!' | '?' | ';' | ':')
+            || (matches!(c, ')' | ']' | '}') && {
+                let (open, close) = match c {
+                    ')' => ('(', ')'),
+                    ']' => ('[', ']'),
+                    '}' => ('{', '}'),
+                    _ => unreachable!(),
+                };
+                text[..end].matches(close).count() > text[..end].matches(open).count()
+            });
+        if !trim {
+            break;
+        }
+        end -= c.len_utf8();
+    }
+    end
+}
+
+/// marked tokenizes bare HTTP(S) URLs before inline emphasis. pulldown-cmark
+/// leaves them as text, so recognize them at the same rendering boundary.
+fn push_inline_text(
+    inline: &mut Line,
+    text: &str,
+    base: Style,
+    theme: &MarkdownTheme,
+    markdown_options: MarkdownOptions<'_>,
+) {
+    let mut rest = text;
+    while let Some(start) = bare_url_start(rest) {
+        inline.push(Span::styled(&rest[..start], base));
+        let url_text = &rest[start..];
+        let end = bare_url_end(url_text);
+        if end == 0 {
+            break;
+        }
+        let url = &url_text[..end];
+        let clickable = markdown_options.hyperlinks && terminal_safe_url(url);
+        if clickable {
+            inline.push(Span::raw(osc8_open(url)));
+        }
+        inline.push(Span::styled(url, theme.link));
+        if clickable {
+            inline.push(Span::raw(OSC8_CLOSE));
+        }
+        rest = &url_text[end..];
+    }
+    inline.push(Span::styled(rest, base));
+}
+
+const OSC8_CLOSE: &str = "\x1b]8;;\x1b\\";
+
+fn osc8_open(url: &str) -> String {
+    format!("\x1b]8;;{url}\x1b\\")
+}
+
+fn osc8_marker(span: &Span) -> Option<Option<&str>> {
+    if !span.zero_width {
+        return None;
+    }
+    if span.text.as_ref() == OSC8_CLOSE {
+        return Some(None);
+    }
+    span.text
+        .strip_prefix("\x1b]8;;")
+        .and_then(|text| text.strip_suffix("\x1b\\"))
+        .map(Some)
+}
+
+/// Close and reopen OSC 8 links at physical row boundaries. Raw spans ride
+/// through the generic wrapper unchanged; without this pass an opener can be
+/// left on the previous row when a long link label wraps.
+fn balance_hyperlinks(lines: Vec<Line>) -> Vec<Line> {
+    if lines.len() <= 1 {
+        return lines;
+    }
+    let mut active: Option<String> = None;
+    let mut balanced = Vec::with_capacity(lines.len());
+    for line in lines {
+        let mut row = Line::new();
+        if let Some(url) = active.as_deref() {
+            row.push(Span::raw(osc8_open(url)));
+        }
+        for span in line.spans {
+            if let Some(url) = osc8_marker(&span) {
+                active = url.map(str::to_string);
+            }
+            row.push(span);
+        }
+        if active.is_some() {
+            row.push(Span::raw(OSC8_CLOSE));
+        }
+        balanced.push(row);
+    }
+    balanced
 }
 
 /// pulldown-cmark is CommonMark-strict: an ordered list may only interrupt a
@@ -177,7 +542,7 @@ fn is_bullet_item(trimmed: &str) -> bool {
 
 /// Render markdown text into styled lines (used standalone too).
 pub fn render_markdown(text: &str, width: usize, theme: &MarkdownTheme) -> Vec<Line> {
-    render_markdown_with(text, width, theme, None)
+    render_markdown_with_options(text, width, theme, MarkdownOptions::default(), None)
 }
 
 /// Mermaid hook: called with the diagram source and content width for
@@ -224,6 +589,17 @@ pub fn render_markdown_with(
     text: &str,
     width: usize,
     theme: &MarkdownTheme,
+    mermaid: Option<MermaidHook<'_>>,
+) -> Vec<Line> {
+    render_markdown_with_options(text, width, theme, MarkdownOptions::default(), mermaid)
+}
+
+/// Render markdown with explicit link behavior and an optional mermaid hook.
+pub fn render_markdown_with_options(
+    text: &str,
+    width: usize,
+    theme: &MarkdownTheme,
+    markdown_options: MarkdownOptions<'_>,
     mut mermaid: Option<MermaidHook<'_>>,
 ) -> Vec<Line> {
     let options =
@@ -244,7 +620,14 @@ pub fn render_markdown_with(
     let mut code_text = String::new();
     let mut list_stack: Vec<Option<u64>> = Vec::new();
     let mut quote_depth = 0usize;
-    let mut link_url: Option<String> = None;
+    struct ActiveLink {
+        href: String,
+        text: String,
+        url: Option<String>,
+        clickable: bool,
+        in_table: bool,
+    }
+    let mut active_link: Option<ActiveLink> = None;
     let mut in_table = false;
     let mut in_table_head = false;
     let mut table_rows: Vec<Vec<String>> = Vec::new();
@@ -269,7 +652,7 @@ pub fn render_markdown_with(
                     span.style = span.style.merged_with(&theme.quote);
                 }
             }
-            out.extend(line.wrap(width.max(1)));
+            out.extend(balance_hyperlinks(line.wrap(width.max(1))));
         };
 
     for event in parser {
@@ -329,8 +712,26 @@ pub fn render_markdown_with(
                     });
                 }
                 Tag::Link { dest_url, .. } => {
-                    link_url = Some(dest_url.to_string());
-                    style_stack.push(theme.link);
+                    let href = dest_url.to_string();
+                    let url = default_link_url(&href, markdown_options);
+                    let clickable = url.is_some() && markdown_options.hyperlinks && !in_table;
+                    let base = if url.is_some() {
+                        theme.link
+                    } else {
+                        // An unresolved target must not look clickable.
+                        *style_stack.last().expect("style stack")
+                    };
+                    style_stack.push(base);
+                    if clickable {
+                        inline.push(Span::raw(osc8_open(url.as_deref().expect("link url"))));
+                    }
+                    active_link = Some(ActiveLink {
+                        href,
+                        text: String::new(),
+                        url,
+                        clickable,
+                        in_table,
+                    });
                 }
                 Tag::Table(_) => {
                     in_table = true;
@@ -420,11 +821,22 @@ pub fn render_markdown_with(
                     style_stack.pop();
                 }
                 TagEnd::Link => {
-                    // Append the URL dimmed when it differs from the text.
-                    if let Some(url) = link_url.take() {
-                        let shown = inline.text();
-                        if !shown.ends_with(&url) && !url.is_empty() {
-                            inline.push(Span::styled(format!(" ({url})"), theme.link_url));
+                    if let Some(link) = active_link.take() {
+                        if link.clickable {
+                            inline.push(Span::raw(OSC8_CLOSE));
+                        }
+                        // Show the original target when it cannot be clicked, or
+                        // when requested, unless the label already displays it.
+                        let show_target = (!link.clickable || markdown_options.show_link_urls)
+                            && link.text != link.href
+                            && format!("mailto:{}", link.text) != link.href;
+                        if show_target {
+                            let target = format!(" ({})", link.href);
+                            if link.in_table {
+                                table_cell.push_str(&target);
+                            } else {
+                                inline.push(Span::styled(target, theme.link_url));
+                            }
                         }
                     }
                     style_stack.pop();
@@ -454,21 +866,47 @@ pub fn render_markdown_with(
                     code_text.push_str(&text);
                 } else if in_table {
                     table_cell.push_str(&text);
+                    if let Some(link) = &mut active_link {
+                        link.text.push_str(&text);
+                    }
                 } else {
                     let base = *style_stack.last().expect("style stack");
-                    inline.push(Span::styled(text.to_string(), base));
+                    if let Some(link) = &mut active_link {
+                        link.text.push_str(&text);
+                        inline.push(Span::styled(text.to_string(), base));
+                    } else {
+                        push_inline_text(&mut inline, &text, base, theme, markdown_options);
+                    }
                 }
             }
             Event::Code(code) => {
+                if let Some(link) = &mut active_link {
+                    link.text.push_str(&code);
+                }
                 if in_table {
                     table_cell.push_str(&code);
                 } else {
                     inline.push(Span::styled(format!("`{code}`"), theme.code));
                 }
             }
-            Event::SoftBreak => inline.push(Span::plain(" ")),
+            Event::SoftBreak => {
+                if let Some(link) = &mut active_link {
+                    link.text.push(' ');
+                }
+                inline.push(Span::plain(" "));
+            }
             Event::HardBreak => {
-                flush_inline(&mut out, &mut inline, quote_depth, theme);
+                let reopen = active_link
+                    .as_ref()
+                    .filter(|link| link.clickable)
+                    .and_then(|link| link.url.clone());
+                if let Some(url) = reopen {
+                    inline.push(Span::raw(OSC8_CLOSE));
+                    flush_inline(&mut out, &mut inline, quote_depth, theme);
+                    inline.push(Span::raw(osc8_open(&url)));
+                } else {
+                    flush_inline(&mut out, &mut inline, quote_depth, theme);
+                }
             }
             Event::Rule => {
                 flush_inline(&mut out, &mut inline, quote_depth, theme);
@@ -616,6 +1054,37 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    fn visible_text(lines: &[Line]) -> String {
+        lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .filter(|span| !span.zero_width)
+                    .map(|span| span.text.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn raw_controls(lines: &[Line]) -> String {
+        lines
+            .iter()
+            .flat_map(|line| &line.spans)
+            .filter(|span| span.zero_width)
+            .map(|span| span.text.as_ref())
+            .collect()
+    }
+
+    fn link_options(hyperlinks: bool, show_link_urls: bool) -> MarkdownOptions<'static> {
+        MarkdownOptions {
+            cwd: None,
+            hyperlinks,
+            show_link_urls,
+        }
+    }
 
     #[test]
     fn renders_basics() {
@@ -807,5 +1276,250 @@ mod tests {
             normalize_list_interruptions(md),
             "**Head:**\n\n4. item\n5. next\n"
         );
+    }
+
+    #[test]
+    fn openable_links_emit_osc8_and_hide_redundant_targets() {
+        let lines = render_markdown_with_options(
+            "[Pi](https://pi.dev/) [mail](mailto:a@b.c) [file](file:///tmp/a)",
+            100,
+            &MarkdownTheme::default(),
+            link_options(true, false),
+            None,
+        );
+        let controls = raw_controls(&lines);
+        assert!(
+            controls.contains("\x1b]8;;https://pi.dev/\x1b\\"),
+            "{controls:?}"
+        );
+        assert!(
+            controls.contains("\x1b]8;;mailto:a@b.c\x1b\\"),
+            "{controls:?}"
+        );
+        assert!(
+            controls.contains("\x1b]8;;file:///tmp/a\x1b\\"),
+            "{controls:?}"
+        );
+        assert_eq!(controls.matches(OSC8_CLOSE).count(), 3);
+        assert_eq!(visible_text(&lines), "Pi mail file");
+    }
+
+    #[test]
+    fn show_link_urls_prints_targets_even_when_clickable() {
+        let lines = render_markdown_with_options(
+            "[Pi](https://pi.dev/)",
+            100,
+            &MarkdownTheme::default(),
+            link_options(true, true),
+            None,
+        );
+        assert!(raw_controls(&lines).contains("\x1b]8;;https://pi.dev/\x1b\\"));
+        assert_eq!(visible_text(&lines), "Pi (https://pi.dev/)");
+    }
+
+    #[test]
+    fn bare_http_urls_emit_osc8_without_repeating_the_target() {
+        let lines = render_markdown_with_options(
+            "[Pi](https://pi.dev/) https://example.com",
+            100,
+            &MarkdownTheme::default(),
+            link_options(true, true),
+            None,
+        );
+        let controls = raw_controls(&lines);
+        assert!(controls.contains("\x1b]8;;https://pi.dev/\x1b\\"));
+        assert!(controls.contains("\x1b]8;;https://example.com\x1b\\"));
+        assert_eq!(
+            visible_text(&lines),
+            "Pi (https://pi.dev/) https://example.com"
+        );
+    }
+
+    #[test]
+    fn bare_urls_leave_sentence_punctuation_outside_the_link() {
+        let lines = render_markdown_with_options(
+            "Visit https://example.com/a(b), next.",
+            100,
+            &MarkdownTheme::default(),
+            link_options(true, false),
+            None,
+        );
+        assert!(raw_controls(&lines).contains("\x1b]8;;https://example.com/a(b)\x1b\\"));
+        assert_eq!(
+            visible_text(&lines),
+            "Visit https://example.com/a(b), next."
+        );
+    }
+
+    #[test]
+    fn unsupported_capability_prints_target_without_osc8() {
+        let lines = render_markdown_with_options(
+            "[Pi](https://pi.dev/)",
+            100,
+            &MarkdownTheme::default(),
+            link_options(false, false),
+            None,
+        );
+        assert!(raw_controls(&lines).is_empty());
+        assert_eq!(visible_text(&lines), "Pi (https://pi.dev/)");
+    }
+
+    #[test]
+    fn unresolved_links_are_plain_text_with_the_original_target() {
+        let theme = MarkdownTheme::default();
+        let dir = tempfile::tempdir().unwrap();
+        let lines = render_markdown_with_options(
+            "[notes](_trash/notes.md) and […](…) [x](vscode://file/x)",
+            100,
+            &theme,
+            MarkdownOptions {
+                cwd: Some(dir.path()),
+                ..link_options(true, false)
+            },
+            None,
+        );
+        assert!(raw_controls(&lines).is_empty());
+        assert_eq!(
+            visible_text(&lines),
+            "notes (_trash/notes.md) and … x (vscode://file/x)"
+        );
+        let notes = lines
+            .iter()
+            .flat_map(|line| &line.spans)
+            .find(|span| !span.zero_width && span.text.as_ref() == "notes")
+            .unwrap();
+        assert_ne!(notes.style, theme.link);
+        assert!(!notes.style.underline);
+    }
+
+    #[test]
+    fn autolinked_email_does_not_repeat_its_mailto_target() {
+        let lines = render_markdown_with_options(
+            "<a@b.c>",
+            100,
+            &MarkdownTheme::default(),
+            link_options(false, false),
+            None,
+        );
+        assert_eq!(visible_text(&lines), "a@b.c");
+    }
+
+    #[test]
+    fn file_links_resolve_existing_paths_and_strip_line_suffixes() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("notes.md");
+        std::fs::write(&file, "notes").unwrap();
+        let expected = path_to_file_url(&file);
+        for href in [
+            "notes.md",
+            "notes.md:12",
+            "notes.md:12:7",
+            "notes.md#L3",
+            "notes.md#L3-L5",
+            "notes.md#L3-5",
+        ] {
+            assert_eq!(
+                resolve_link_url(href, dir.path()).as_deref(),
+                Some(expected.as_str()),
+                "{href}"
+            );
+        }
+        assert_eq!(
+            resolve_link_url(&file.to_string_lossy(), Path::new("/elsewhere")).as_deref(),
+            Some(expected.as_str())
+        );
+        assert_eq!(resolve_link_url("missing.md", dir.path()), None);
+        assert_eq!(resolve_link_url("#section", dir.path()), None);
+        assert_eq!(resolve_link_url("vscode://file/x", dir.path()), None);
+        assert_eq!(
+            resolve_link_url("HTTP://example.com/a", dir.path()).as_deref(),
+            Some("HTTP://example.com/a")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn generated_file_urls_percent_encode_path_characters() {
+        assert_eq!(
+            path_to_file_url(Path::new("/tmp/a b#c%.md")),
+            "file:///tmp/a%20b%23c%25.md"
+        );
+        assert_eq!(
+            path_to_file_url(Path::new(r"/tmp/a\b")),
+            "file:///tmp/a%5Cb"
+        );
+        use std::os::unix::ffi::OsStringExt as _;
+        let non_utf8 = std::ffi::OsString::from_vec(vec![b'/', b't', b'm', b'p', b'/', 0x80]);
+        assert_eq!(path_to_file_url(Path::new(&non_utf8)), "file:///tmp/%80");
+    }
+
+    #[test]
+    fn wrapped_links_reopen_osc8_on_each_physical_row() {
+        let lines = render_markdown_with_options(
+            "before [a very long link label](https://example.com) after",
+            12,
+            &MarkdownTheme::default(),
+            link_options(true, false),
+            None,
+        );
+        assert!(lines.len() > 2);
+        for line in &lines {
+            let raw = raw_controls(std::slice::from_ref(line));
+            let opens = raw.matches("\x1b]8;;https://example.com\x1b\\").count();
+            let closes = raw.matches(OSC8_CLOSE).count();
+            assert_eq!(opens, closes, "unbalanced row: {line:?}");
+        }
+    }
+
+    #[test]
+    fn hard_broken_links_close_and_reopen_osc8() {
+        let lines = render_markdown_with_options(
+            "[foo  \nbar](https://example.com)",
+            80,
+            &MarkdownTheme::default(),
+            link_options(true, false),
+            None,
+        );
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        for line in &lines {
+            let raw = raw_controls(std::slice::from_ref(line));
+            assert_eq!(raw.matches("\x1b]8;;https://example.com\x1b\\").count(), 1);
+            assert_eq!(raw.matches(OSC8_CLOSE).count(), 1);
+        }
+    }
+
+    #[test]
+    fn markdown_component_cache_includes_link_options() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("notes.md"), "notes").unwrap();
+        let mut markdown = Markdown::new_with_options(
+            "[notes](notes.md)",
+            MarkdownTheme::default(),
+            MarkdownOptions {
+                cwd: Some(dir.path()),
+                hyperlinks: true,
+                show_link_urls: false,
+            },
+        );
+        let first = markdown.render(80);
+        assert!(!raw_controls(&first).is_empty());
+
+        let other = tempfile::tempdir().unwrap();
+        std::fs::write(other.path().join("notes.md"), "other").unwrap();
+        markdown.set_options(MarkdownOptions {
+            cwd: Some(other.path()),
+            hyperlinks: true,
+            show_link_urls: false,
+        });
+        let second = markdown.render(80);
+        assert_ne!(raw_controls(&first), raw_controls(&second));
+
+        markdown.set_options(MarkdownOptions {
+            cwd: Some(other.path()),
+            hyperlinks: true,
+            show_link_urls: true,
+        });
+        let third = markdown.render(80);
+        assert_eq!(visible_text(&third), "notes (notes.md)");
     }
 }

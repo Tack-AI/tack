@@ -71,6 +71,211 @@ async fn write_then_read_roundtrip() {
 }
 
 #[tokio::test]
+async fn write_creates_the_written_path_not_a_compatibility_variant() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = WriteTool::new(services_in(&dir));
+    let cases = [
+        ("my\u{3000}notes.md", "my notes.md"),
+        (
+            "Screenshot 2024-01-01 at 10.00.00 AM.png",
+            "Screenshot 2024-01-01 at 10.00.00\u{202F}AM.png",
+        ),
+        ("Capture d'écran.txt", "Capture d’écran.txt"),
+    ];
+    for (index, (written, variant)) in cases.into_iter().enumerate() {
+        std::fs::write(dir.path().join(variant), format!("variant {index}")).unwrap();
+        run_tool(
+            &write,
+            json!({"path": written, "content": format!("written {index}")}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(written)).unwrap(),
+            format!("written {index}")
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(variant)).unwrap(),
+            format!("variant {index}")
+        );
+    }
+
+    run_tool(
+        &write,
+        json!({"path": "@types/global.d.ts", "content": "declare global {}\n"}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        dir.path().join("@types/global.d.ts").is_file(),
+        "a leading @ is part of the directory name"
+    );
+    assert!(!dir.path().join("types/global.d.ts").exists());
+}
+
+#[tokio::test]
+async fn read_edit_ls_grep_and_find_share_the_same_path_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let plain_dir = dir.path().join("my dir");
+    std::fs::create_dir(&plain_dir).unwrap();
+    std::fs::write(plain_dir.join("notes.txt"), "before").unwrap();
+    let services = services_in(&dir);
+    let unicode_dir = "my\u{3000}dir";
+    let unicode_file = "my\u{3000}dir/notes.txt";
+
+    let read = ReadTool::new(services.clone());
+    let out = run_tool(&read, json!({"path": unicode_file}))
+        .await
+        .unwrap();
+    assert_eq!(out, "before");
+
+    let edit = EditTool::new(services.clone());
+    let out = run_tool(
+        &edit,
+        json!({
+            "path": unicode_file,
+            "edits": [{"oldText": "before", "newText": "after"}]
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(out.contains("my dir/notes.txt"), "{out}");
+    assert!(!out.contains(unicode_file), "{out}");
+    assert_eq!(
+        std::fs::read_to_string(plain_dir.join("notes.txt")).unwrap(),
+        "after"
+    );
+
+    let ls = LsTool::new(services.clone());
+    let out = run_tool(&ls, json!({"path": unicode_dir})).await.unwrap();
+    assert_eq!(out, "notes.txt");
+
+    let grep = GrepTool::new(services.clone());
+    let out = run_tool(&grep, json!({"pattern": "after", "path": unicode_dir}))
+        .await
+        .unwrap();
+    assert_eq!(out, "notes.txt:1: after");
+
+    let find = FindTool::new(services);
+    let out = run_tool(&find, json!({"pattern": "*.txt", "path": unicode_dir}))
+        .await
+        .unwrap();
+    assert_eq!(out, "notes.txt");
+    assert!(
+        !dir.path().join(unicode_dir).exists(),
+        "fallback must not create or switch to the Unicode-space path"
+    );
+}
+
+#[tokio::test]
+async fn read_and_edit_prefer_the_written_path_over_a_real_sibling() {
+    let dir = tempfile::tempdir().unwrap();
+    let written = "meeting\u{3000}notes.md";
+    let sibling = "meeting notes.md";
+    std::fs::write(dir.path().join(written), "before written").unwrap();
+    std::fs::write(dir.path().join(sibling), "before sibling").unwrap();
+    let services = services_in(&dir);
+
+    let read = ReadTool::new(services.clone());
+    let out = run_tool(&read, json!({"path": written})).await.unwrap();
+    assert_eq!(out, "before written");
+
+    let edit = EditTool::new(services);
+    run_tool(
+        &edit,
+        json!({
+            "path": written,
+            "edits": [{"oldText": "before", "newText": "after"}]
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(written)).unwrap(),
+        "after written"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(sibling)).unwrap(),
+        "before sibling"
+    );
+}
+
+#[tokio::test]
+async fn waiting_edit_selects_its_path_after_the_earlier_mutation() {
+    use std::future::Future as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let written = "meeting\u{3000}notes.md";
+    let fallback = "meeting notes.md";
+    std::fs::write(dir.path().join(written), "before written").unwrap();
+    std::fs::write(dir.path().join(fallback), "before fallback").unwrap();
+    let services = services_in(&dir);
+    let edit = EditTool::new(services.clone());
+
+    // Model an edit queued behind an earlier mutation. Polling once must park
+    // it on the lock before it probes any candidate.
+    let earlier_mutation = services.mutation_lock.lock().await;
+    let mut call = Box::pin(edit.execute(
+        "queued-edit",
+        json!({
+            "path": written,
+            "edits": [{"oldText": "before", "newText": "after"}]
+        }),
+        CancellationToken::new(),
+        &noop_update,
+    ));
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(call.as_mut().poll(&mut context).is_pending());
+
+    std::fs::remove_file(dir.path().join(written)).unwrap();
+    std::fs::write(dir.path().join(fallback), "before fallback").unwrap();
+    drop(earlier_mutation);
+    call.await.unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(fallback)).unwrap(),
+        "after fallback"
+    );
+    assert!(!dir.path().join(written).exists());
+}
+
+#[tokio::test]
+async fn read_image_results_name_each_file_and_the_fallback_spelling() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("shots")).unwrap();
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgba8(1, 1)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let png = png.into_inner();
+    std::fs::write(dir.path().join("shots/a.png"), &png).unwrap();
+    std::fs::write(dir.path().join("shots/b.png"), &png).unwrap();
+    std::fs::write(dir.path().join("shots/plain space.png"), &png).unwrap();
+    std::fs::write(dir.path().join("shots/broken.png"), "not a png").unwrap();
+    let read = ReadTool::new(services_in(&dir));
+
+    for name in ["a.png", "b.png"] {
+        let out = run_tool(&read, json!({"path": format!("shots/{name}")}))
+            .await
+            .unwrap();
+        assert_eq!(out, format!("Read image file shots/{name} [image/png]"));
+    }
+    let out = run_tool(&read, json!({"path": "shots/plain\u{00A0}space.png"}))
+        .await
+        .unwrap();
+    assert_eq!(out, "Read image file shots/plain space.png [image/png]");
+
+    let out = run_tool(&read, json!({"path": "shots/broken.png"}))
+        .await
+        .unwrap();
+    assert!(
+        out.starts_with("Read image file shots/broken.png [image/png]\n"),
+        "{out}"
+    );
+    assert!(out.contains("[Image omitted:"), "{out}");
+}
+
+#[tokio::test]
 async fn edit_exact_and_fuzzy() {
     let dir = tempfile::tempdir().unwrap();
     let services = services_in(&dir);

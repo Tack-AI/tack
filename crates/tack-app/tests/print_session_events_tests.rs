@@ -37,7 +37,7 @@ fn json_print_writes_header_before_session_start_entry_and_agent_events() {
             "name": "demo",
             "command": demo_plugin_bin(),
             "args": [],
-            "env": {"TACK_DEMO_SESSION_MARKERS": "1"},
+            "env": {"TACK_DEMO_SESSION_MARKERS": "1", "TACK_DEMO_SESSION_USAGE": "1"},
         })
         .to_string(),
     )
@@ -113,7 +113,13 @@ fn json_print_writes_header_before_session_start_entry_and_agent_events() {
     );
     assert_eq!(lines[1]["entry"]["customType"], "start-marker");
     assert_eq!(lines[1]["entry"]["data"], "startup");
-    assert_eq!(lines[2]["type"], "agent_start", "{lines:?}");
+    assert_eq!(lines[2]["type"], "entry_appended", "{lines:?}");
+    assert_eq!(lines[2]["entry"]["type"], "usage");
+    assert_eq!(lines[2]["entry"]["kind"], "subagent");
+    assert_eq!(lines[2]["entry"]["provider"], "demo-provider");
+    assert_eq!(lines[2]["entry"]["model"], "demo-child");
+    assert_eq!(lines[2]["entry"]["usage"]["totalTokens"], 3);
+    assert_eq!(lines[3]["type"], "agent_start", "{lines:?}");
     assert_eq!(
         lines
             .iter()
@@ -140,6 +146,15 @@ fn json_print_writes_header_before_session_start_entry_and_agent_events() {
             .count(),
         1
     );
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| entry.type_name() == "usage")
+            .count(),
+        1,
+        "appendUsage must persist exactly one usage entry: {entries:?}"
+    );
+    assert_eq!(session.session_totals().total_tokens, 3);
     assert_eq!(
         entries
             .iter()

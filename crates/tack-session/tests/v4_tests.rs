@@ -748,6 +748,35 @@ fn v3_migration_imports_full_usage_fields() {
     assert_eq!(rows[0].usage.reasoning, Some(4));
 }
 
+/// A childSession attribution follows the migrated assistant entry id;
+/// otherwise stats would charge the child message and its parent usage twice.
+#[test]
+fn v3_migration_remaps_child_usage_attribution() {
+    let tmp = tempfile::tempdir().unwrap();
+    let content = concat!(
+        "{\"type\":\"session\",\"version\":3,\"id\":\"s9b\",\"timestamp\":\"2026-01-01T00:00:00.000Z\",\"cwd\":\"/work\"}\n",
+        "{\"type\":\"message\",\"id\":\"child-m1\",\"parentId\":null,\"timestamp\":\"2026-01-01T00:00:01.000Z\",\"message\":{\"role\":\"assistant\",\"content\":[],\"api\":\"messages\",\"provider\":\"anthropic\",\"model\":\"claude\",\"usage\":{\"input\":10,\"output\":5,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":15,\"cost\":{\"input\":0.0,\"output\":0.0,\"cacheRead\":0.0,\"cacheWrite\":0.0,\"total\":0.0}},\"stopReason\":\"stop\",\"timestamp\":2}}\n",
+        "{\"type\":\"usage\",\"id\":\"parent-usage\",\"parentId\":\"child-m1\",\"timestamp\":\"2026-01-01T00:00:02.000Z\",\"kind\":\"subagent\",\"provider\":\"anthropic\",\"model\":\"claude\",\"usage\":{\"input\":10,\"output\":5,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":15,\"cost\":{\"input\":0.0,\"output\":0.0,\"cacheRead\":0.0,\"cacheWrite\":0.0,\"total\":0.0}},\"childSession\":{\"sessionId\":\"child-session\",\"entryId\":\"child-m1\"}}\n",
+    );
+    let path = write_v3(&tmp, "s.jsonl", content);
+    let store = V4Store::open(&path).unwrap();
+    let migrated_entry_id = store.entries()[0].base().id.clone();
+    assert_eq!(
+        serde_json::to_value(&store.entries()[0]).unwrap()["legacyId"],
+        "child-m1"
+    );
+    let V4Entry::Custom {
+        custom_type, data, ..
+    } = &store.entries()[1]
+    else {
+        panic!("usage entry did not migrate")
+    };
+    assert_eq!(custom_type, "usage");
+    let data = data.as_ref().unwrap();
+    assert_eq!(data["childSession"]["sessionId"], "child-session");
+    assert_eq!(data["childSession"]["entryId"], migrated_entry_id);
+}
+
 /// A retained record whose payload no longer fits the typed schema is
 /// preserved as a payload-carrying custom entry — the migration must
 /// not abort on one bad record (upstream passes payloads through).
@@ -1069,6 +1098,7 @@ fn pi_session_continues_natively_in_tack() {
             timestamp: 0,
         },
         message: AgentMessage::user(text),
+        legacy_id: None,
         terminate: None,
     };
     // A pi session closed mid-run: tip/config/state under `pi.*`, plus
@@ -1277,6 +1307,124 @@ fn session_manager_v4_end_to_end() {
     let store2 = V4Store::open(&path).unwrap();
     assert_eq!(store2.entries().len(), 7);
     assert_eq!(store2.branch_tip("main"), Some(Some(m3)));
+}
+
+#[test]
+fn session_manager_v3_usage_entry_round_trip_and_migration() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let session_dir = tmp.path().join("sessions");
+    let mut mgr =
+        SessionManager::create_with_backend(&cwd, Some(session_dir), SessionBackend::Jsonl)
+            .unwrap();
+    let path = mgr.session_file().unwrap().to_path_buf();
+    mgr.append_message(AgentMessage::user("parent")).unwrap();
+    let context_len = mgr.build_session_context().messages.len();
+    let mut usage = tack_ai::Usage::zero();
+    usage.input = 11;
+    usage.output = 7;
+    usage.cache_read = 3;
+    usage.cache_write = 2;
+    usage.reasoning = Some(5);
+    usage.total_tokens = 23;
+    usage.cost.total = 0.75;
+    mgr.append_usage(
+        "extension",
+        "anthropic",
+        "claude-child",
+        usage,
+        Some("independent run".into()),
+    )
+    .unwrap();
+    assert_eq!(mgr.build_session_context().messages.len(), context_len);
+    drop(mgr);
+
+    let raw = std::fs::read_to_string(&path).unwrap();
+    let has_usage_entry = raw
+        .lines()
+        .filter_map(tack_session::SessionLine::parse)
+        .any(|line| {
+            matches!(
+                line,
+                tack_session::SessionLine::Entry(tack_session::SessionEntry::Usage { .. })
+            )
+        });
+    assert!(has_usage_entry, "missing v3 usage entry: {raw}");
+    let reopened = SessionManager::open_with_backend(&path, None, SessionBackend::Jsonl).unwrap();
+    assert!(matches!(
+        &reopened.entries()[1],
+        tack_session::SessionEntry::Usage { kind, provider, model, note, usage, .. }
+            if kind == "extension" && provider == "anthropic" && model == "claude-child"
+                && note.as_deref() == Some("independent run") && usage.input == 11
+                && usage.reasoning == Some(5)
+    ));
+    assert_eq!(reopened.session_totals().total_tokens, 23);
+    assert_eq!(reopened.session_totals().cost.total, 0.75);
+    assert_eq!(reopened.build_session_context().messages.len(), context_len);
+    drop(reopened);
+
+    // Default open upgrades the same v3 entry to the v4 custom + ledger
+    // representation without changing its public shape or context behavior.
+    let migrated = SessionManager::open(&path, None).unwrap();
+    assert!(matches!(
+        &migrated.entries()[1],
+        tack_session::SessionEntry::Usage { kind, provider, model, usage, .. }
+            if kind == "extension" && provider == "anthropic" && model == "claude-child"
+                && usage.input == 11 && usage.total_tokens == 23
+    ));
+    assert_eq!(migrated.session_totals().total_tokens, 23);
+    assert_eq!(migrated.build_session_context().messages.len(), context_len);
+}
+
+#[test]
+fn session_manager_v4_usage_entry_round_trip() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let session_dir = tmp.path().join("sessions");
+    let mut mgr = SessionManager::create(&cwd, Some(session_dir)).unwrap();
+    let path = mgr.session_file().unwrap().to_path_buf();
+    mgr.append_message(AgentMessage::user("parent")).unwrap();
+    let context_len = mgr.build_session_context().messages.len();
+    let mut usage = tack_ai::Usage::zero();
+    usage.input = 40;
+    usage.output = 10;
+    usage.total_tokens = 50;
+    usage.cost.total = 0.25;
+    mgr.append_usage_attributed(
+        "subagent",
+        "openai",
+        "gpt-test",
+        usage,
+        Some("reviewer".into()),
+        Some(tack_session::UsageAttribution {
+            session_id: "child-session".into(),
+            entry_id: "child-entry".into(),
+        }),
+    )
+    .unwrap();
+    assert_eq!(mgr.build_session_context().messages.len(), context_len);
+    drop(mgr);
+
+    let store = V4Store::open(&path).unwrap();
+    assert_eq!(store.usage_rows().len(), 1);
+    let row = &store.usage_rows()[0];
+    assert_eq!(row.usage.input, 40);
+    assert_eq!(row.details.as_ref().unwrap()["provider"], "openai");
+    assert_eq!(row.details.as_ref().unwrap()["model"], "gpt-test");
+
+    let reopened = SessionManager::open(&path, None).unwrap();
+    let entries = reopened.entries();
+    assert!(matches!(
+        &entries[1],
+        tack_session::SessionEntry::Usage { kind, provider, model, note, child_session, .. }
+            if kind == "subagent" && provider == "openai" && model == "gpt-test" && note.as_deref() == Some("reviewer")
+                && child_session.as_ref().is_some_and(|child| child.session_id == "child-session" && child.entry_id == "child-entry")
+    ));
+    assert_eq!(reopened.session_totals().input, 40);
+    assert_eq!(reopened.session_totals().cost.total, 0.25);
+    assert_eq!(reopened.build_session_context().messages.len(), context_len);
 }
 
 #[test]

@@ -53,6 +53,17 @@ pub struct ContextEditReplacement {
     pub content: ContextEditContent,
 }
 
+/// Identifies the independent session entry that an external usage record
+/// duplicates for accounting. Stats uses it to avoid charging that assistant
+/// message twice while preserving unrecorded messages and internal calls.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UsageAttribution {
+    #[serde(rename = "sessionId")]
+    pub session_id: String,
+    #[serde(rename = "entryId")]
+    pub entry_id: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type")]
 pub enum SessionEntry {
@@ -146,6 +157,22 @@ pub enum SessionEntry {
         #[serde(rename = "fromHook", skip_serializing_if = "Option::is_none")]
         from_hook: Option<bool>,
     },
+    #[serde(rename = "usage")]
+    Usage {
+        #[serde(default)]
+        id: String,
+        #[serde(rename = "parentId")]
+        parent_id: Option<String>,
+        timestamp: String,
+        kind: String,
+        provider: String,
+        model: String,
+        usage: Usage,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+        #[serde(rename = "childSession", skip_serializing_if = "Option::is_none")]
+        child_session: Option<UsageAttribution>,
+    },
     #[serde(rename = "custom")]
     Custom {
         #[serde(default)]
@@ -216,6 +243,7 @@ impl SessionEntry {
             | SessionEntry::ThinkingLevelChange { id, .. }
             | SessionEntry::Compaction { id, .. }
             | SessionEntry::BranchSummary { id, .. }
+            | SessionEntry::Usage { id, .. }
             | SessionEntry::Custom { id, .. }
             | SessionEntry::CustomMessage { id, .. }
             | SessionEntry::ContextEdit { id, .. }
@@ -231,6 +259,7 @@ impl SessionEntry {
             | SessionEntry::ThinkingLevelChange { parent_id, .. }
             | SessionEntry::Compaction { parent_id, .. }
             | SessionEntry::BranchSummary { parent_id, .. }
+            | SessionEntry::Usage { parent_id, .. }
             | SessionEntry::Custom { parent_id, .. }
             | SessionEntry::CustomMessage { parent_id, .. }
             | SessionEntry::ContextEdit { parent_id, .. }
@@ -246,6 +275,7 @@ impl SessionEntry {
             | SessionEntry::ThinkingLevelChange { id, .. }
             | SessionEntry::Compaction { id, .. }
             | SessionEntry::BranchSummary { id, .. }
+            | SessionEntry::Usage { id, .. }
             | SessionEntry::Custom { id, .. }
             | SessionEntry::CustomMessage { id, .. }
             | SessionEntry::ContextEdit { id, .. }
@@ -261,6 +291,7 @@ impl SessionEntry {
             | SessionEntry::ThinkingLevelChange { parent_id, .. }
             | SessionEntry::Compaction { parent_id, .. }
             | SessionEntry::BranchSummary { parent_id, .. }
+            | SessionEntry::Usage { parent_id, .. }
             | SessionEntry::Custom { parent_id, .. }
             | SessionEntry::CustomMessage { parent_id, .. }
             | SessionEntry::ContextEdit { parent_id, .. }
@@ -276,6 +307,7 @@ impl SessionEntry {
             | SessionEntry::ThinkingLevelChange { timestamp, .. }
             | SessionEntry::Compaction { timestamp, .. }
             | SessionEntry::BranchSummary { timestamp, .. }
+            | SessionEntry::Usage { timestamp, .. }
             | SessionEntry::Custom { timestamp, .. }
             | SessionEntry::CustomMessage { timestamp, .. }
             | SessionEntry::ContextEdit { timestamp, .. }
@@ -291,6 +323,7 @@ impl SessionEntry {
             SessionEntry::ThinkingLevelChange { .. } => "thinking_level_change",
             SessionEntry::Compaction { .. } => "compaction",
             SessionEntry::BranchSummary { .. } => "branch_summary",
+            SessionEntry::Usage { .. } => "usage",
             SessionEntry::Custom { .. } => "custom",
             SessionEntry::CustomMessage { .. } => "custom_message",
             SessionEntry::ContextEdit { .. } => "context_edit",

@@ -291,6 +291,8 @@ mod tests {
 
     fn test_model() -> Model {
         Model {
+            rank: None,
+            label: None,
             id: "test-model".into(),
             name: "Test".into(),
             api: "anthropic-messages".into(),

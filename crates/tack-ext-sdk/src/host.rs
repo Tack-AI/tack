@@ -10,9 +10,10 @@ use serde_json::Value;
 
 use crate::{Error, PeerError};
 use tack_ext::rpc3::{
-    AppendEntryParams, ExecRunParams, ExecRunResult, HostCapabilities, InitializeParams, LogLevel,
-    RunMode, SendUserMessageParams, SessionInfo, Snapshot, UiConfirmParams, UiInputParams,
-    UiNotifyParams, UiSelectParams, WarningParams, WidgetUpdateParams, method,
+    AppendEntryParams, AppendUsageParams, ExecRunParams, ExecRunResult, HostCapabilities,
+    InitializeParams, LogLevel, RunMode, SendUserMessageParams, SessionInfo, Snapshot,
+    UiConfirmParams, UiInputParams, UiNotifyParams, UiSelectParams, WarningParams,
+    WidgetUpdateParams, method,
 };
 use tack_ext::v3::JsonRpcPeer;
 
@@ -244,6 +245,12 @@ impl Host {
             },
         )
         .await
+    }
+
+    /// `session/appendUsage` — record model-attributed usage without
+    /// adding a message to the LLM context or rendered transcript.
+    pub async fn append_usage(&self, record: AppendUsageParams) -> Result<(), PeerError> {
+        self.call_unit(method::SESSION_APPEND_USAGE, &record).await
     }
 
     /// `snapshot/get` (versioned read-only digest).

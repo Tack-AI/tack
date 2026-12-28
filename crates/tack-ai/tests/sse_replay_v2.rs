@@ -64,6 +64,8 @@ async fn serve_with_status(
 
 fn make_model(api: &str, provider: &str, base_url: &str) -> Model {
     Model {
+        rank: None,
+        label: None,
         id: "test-model".to_string(),
         name: "Test".to_string(),
         api: api.to_string(),

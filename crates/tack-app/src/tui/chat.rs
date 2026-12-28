@@ -3,7 +3,7 @@
 //! `modes/interactive/components/`).
 
 use tack_ai::{AssistantMessage, ContentBlock, StopReason};
-use tack_tui::components::markdown::render_markdown;
+use tack_tui::components::markdown::{MarkdownOptions, render_markdown_with_options};
 use tack_tui::{Line, Span, Style};
 
 use super::stream_md::StreamMarkdownCache;
@@ -12,7 +12,7 @@ use super::theme::Theme;
 /// Rendering capabilities for media embedded in chat entries (mermaid
 /// diagrams → inline images / half-block fallback).
 #[derive(Clone, Copy, Debug, Default)]
-pub struct Media {
+pub struct Media<'a> {
     pub image_protocol: Option<tack_tui::image::ImageProtocol>,
     pub mermaid: bool,
     /// hideThinkingBlock: never render thinking content (streaming or done).
@@ -27,6 +27,8 @@ pub struct Media {
     pub main_screen: bool,
     /// terminal.imageWidthCells: cap for rendered image width.
     pub image_width_cells: Option<u16>,
+    /// Markdown file-link base, OSC 8 capability and target display setting.
+    pub markdown: MarkdownOptions<'a>,
 }
 
 /// A line in the unified display list: chat entry or tool card (rendered
@@ -145,7 +147,7 @@ impl ChatEntry {
 
     /// Render to lines (finalized entries only — streaming entries use
     /// `render_streaming`).
-    pub fn render(&self, width: u16, theme: &Theme, media: Media) -> Vec<Line> {
+    pub fn render(&self, width: u16, theme: &Theme, media: Media<'_>) -> Vec<Line> {
         match self {
             ChatEntry::User { text } => render_user(text, width, theme),
             ChatEntry::Assistant {
@@ -191,7 +193,13 @@ impl ChatEntry {
                 vec![line, Line::new()]
             }
             ChatEntry::Markdown { text } => {
-                let mut lines = render_markdown(text, width as usize, &theme.markdown);
+                let mut lines = render_markdown_with_options(
+                    text,
+                    width as usize,
+                    &theme.markdown,
+                    media.markdown,
+                    None,
+                );
                 lines.push(Line::new());
                 lines
             }
@@ -223,15 +231,21 @@ impl ChatEntry {
                     theme.accent,
                 )];
                 lines.extend(
-                    render_markdown(summary, width as usize, &theme.markdown)
-                        .into_iter()
-                        .map(|mut l| {
-                            l.spans.insert(0, Span::styled("  ", Style::default()));
-                            for span in &mut l.spans {
-                                span.style = span.style.merged_with(&theme.muted);
-                            }
-                            l
-                        }),
+                    render_markdown_with_options(
+                        summary,
+                        width as usize,
+                        &theme.markdown,
+                        media.markdown,
+                        None,
+                    )
+                    .into_iter()
+                    .map(|mut l| {
+                        l.spans.insert(0, Span::styled("  ", Style::default()));
+                        for span in &mut l.spans {
+                            span.style = span.style.merged_with(&theme.muted);
+                        }
+                        l
+                    }),
                 );
                 lines.push(Line::new());
                 lines
@@ -289,7 +303,7 @@ pub fn render_assistant(
     streaming: bool,
     width: u16,
     theme: &Theme,
-    media: Media,
+    media: Media<'_>,
 ) -> Vec<Line> {
     render_assistant_inner(message, streaming, width, theme, media, None)
 }
@@ -301,7 +315,7 @@ pub fn render_assistant_streaming(
     message: &AssistantMessage,
     width: u16,
     theme: &Theme,
-    media: Media,
+    media: Media<'_>,
     cache: &mut StreamMarkdownCache,
 ) -> Vec<Line> {
     render_assistant_inner(message, true, width, theme, media, Some(cache))
@@ -312,7 +326,7 @@ fn render_assistant_inner(
     streaming: bool,
     width: u16,
     theme: &Theme,
-    media: Media,
+    media: Media<'_>,
     mut cache: Option<&mut StreamMarkdownCache>,
 ) -> Vec<Line> {
     let mut mermaid_hook = |source: &str, w: usize| -> Option<Vec<Line>> {
@@ -330,10 +344,21 @@ fn render_assistant_inner(
                 }
                 if streaming || media.expand_thinking {
                     let rendered = match &mut cache {
-                        Some(c) => {
-                            c.render(block_index, thinking, width as usize, &theme.markdown, None)
-                        }
-                        None => render_markdown(thinking, width as usize, &theme.markdown),
+                        Some(c) => c.render_with_options(
+                            block_index,
+                            thinking,
+                            width as usize,
+                            &theme.markdown,
+                            media.markdown,
+                            None,
+                        ),
+                        None => render_markdown_with_options(
+                            thinking,
+                            width as usize,
+                            &theme.markdown,
+                            media.markdown,
+                            None,
+                        ),
                     };
                     lines.extend(rendered.into_iter().map(|mut l| {
                         for span in &mut l.spans {
@@ -354,21 +379,23 @@ fn render_assistant_inner(
                     continue;
                 }
                 let rendered = match &mut cache {
-                    Some(c) => c.render(
+                    Some(c) => c.render_with_options(
                         block_index,
                         text,
                         width as usize,
                         &theme.markdown,
+                        media.markdown,
                         if media.mermaid {
                             Some(&mut mermaid_hook)
                         } else {
                             None
                         },
                     ),
-                    None => tack_tui::components::markdown::render_markdown_with(
+                    None => render_markdown_with_options(
                         text,
                         width as usize,
                         &theme.markdown,
+                        media.markdown,
                         if media.mermaid {
                             Some(&mut mermaid_hook)
                         } else {
@@ -451,6 +478,45 @@ mod tests {
             end_turn: None,
             timestamp: 0,
         }
+    }
+
+    #[test]
+    fn assistant_file_links_use_session_options() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("notes.md"), "notes").unwrap();
+        let message = test_message(vec![ContentBlock::Text {
+            text: "[notes](notes.md:12)".to_string(),
+            text_signature: None,
+        }]);
+        let media = Media {
+            markdown: MarkdownOptions {
+                cwd: Some(dir.path()),
+                hyperlinks: true,
+                show_link_urls: false,
+            },
+            ..Media::default()
+        };
+        let lines = render_assistant(&message, false, 80, &Theme::dark(), media);
+        assert!(
+            lines
+                .iter()
+                .flat_map(|line| &line.spans)
+                .any(|span| span.zero_width && span.text.contains("file://"))
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.text().contains("(notes.md:12)"))
+        );
+
+        let mut show_targets = media;
+        show_targets.markdown.show_link_urls = true;
+        let lines = render_assistant(&message, false, 80, &Theme::dark(), show_targets);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.text().contains("(notes.md:12)"))
+        );
     }
 
     #[test]

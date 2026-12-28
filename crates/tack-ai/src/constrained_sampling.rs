@@ -6,6 +6,11 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+/// Provider-specific rejection for a schema keyword/value pair. This lets a
+/// `prefer` tool fall back before a request when a provider's strict subset is
+/// narrower than the common strict converter.
+pub type UnsupportedStrictSchemaKeywordCheck = dyn Fn(&str, &Value) -> bool;
+
 /// `Tool.constrainedSampling` declaration (TS types.ts).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -85,13 +90,23 @@ fn schema_allows_null(schema: &Value) -> bool {
     )
 }
 
-fn make_node_strict(schema: &mut Value) -> Result<(), String> {
+fn make_node_strict(
+    schema: &mut Value,
+    is_unsupported_keyword: Option<&UnsupportedStrictSchemaKeywordCheck>,
+) -> Result<(), String> {
     let Some(obj) = schema.as_object_mut() else {
         return Err("boolean schemas are unsupported".to_string());
     };
     for key in UNSUPPORTED_STRICT_SCHEMA_KEYS {
         if obj.contains_key(*key) {
             return Err(format!("{key} schemas are unsupported"));
+        }
+    }
+    if let Some(check) = is_unsupported_keyword {
+        for (key, value) in obj.iter() {
+            if check(key, value) {
+                return Err(format!("{key}: {value} is unsupported"));
+            }
         }
     }
     if !obj.contains_key("type") && !obj.contains_key("anyOf") && !obj.contains_key("enum") {
@@ -109,7 +124,7 @@ fn make_node_strict(schema: &mut Value) -> Result<(), String> {
             if is_structured_schema(variant) {
                 return Err("object and array unions are unsupported".to_string());
             }
-            make_node_strict(variant)?;
+            make_node_strict(variant, is_unsupported_keyword)?;
         }
     }
 
@@ -117,7 +132,7 @@ fn make_node_strict(schema: &mut Value) -> Result<(), String> {
         if items.is_array() {
             return Err("tuple schemas are unsupported".to_string());
         }
-        make_node_strict(items)?;
+        make_node_strict(items, is_unsupported_keyword)?;
     }
 
     let is_object = obj.get("type") == Some(&Value::String("object".to_string()));
@@ -166,7 +181,7 @@ fn make_node_strict(schema: &mut Value) -> Result<(), String> {
         return Err("required contains an unknown property".to_string());
     }
     for (key, property) in properties.iter_mut() {
-        make_node_strict(property)?;
+        make_node_strict(property, is_unsupported_keyword)?;
         if !required.contains(key) && !schema_allows_null(property) {
             let original = property.clone();
             *property = Value::Array(vec![
@@ -192,30 +207,54 @@ fn make_node_strict(schema: &mut Value) -> Result<(), String> {
 
 /// Convert a tool schema to the strict subset expected by provider
 /// constrained sampling (TS makeStrictJsonSchema).
-pub fn make_strict_json_schema(schema: &Value) -> Result<Value, String> {
+fn make_strict_json_schema_impl(
+    schema: &Value,
+    is_unsupported_keyword: Option<&UnsupportedStrictSchemaKeywordCheck>,
+) -> Result<Value, String> {
     if !schema.is_object() {
         return Err("root schema must have type object".to_string());
     }
     let mut cloned = schema.clone();
-    make_node_strict(&mut cloned)?;
+    make_node_strict(&mut cloned, is_unsupported_keyword)?;
     if cloned.get("type") != Some(&Value::String("object".to_string())) {
         return Err("root schema must have type object".to_string());
     }
     Ok(cloned)
 }
 
+pub fn make_strict_json_schema(schema: &Value) -> Result<Value, String> {
+    make_strict_json_schema_impl(schema, None)
+}
+
+pub fn make_strict_json_schema_with(
+    schema: &Value,
+    is_unsupported_keyword: &UnsupportedStrictSchemaKeywordCheck,
+) -> Result<Value, String> {
+    make_strict_json_schema_impl(schema, Some(is_unsupported_keyword))
+}
+
+/// Returns true only for `strict: "prefer"`. Required tools must never be
+/// silently downgraded after a provider rejection.
+pub fn prefers_json_schema_strict_sampling(tool: &crate::types::ToolDefinition) -> bool {
+    matches!(
+        &tool.constrained_sampling,
+        Some(ConstrainedSampling::JsonSchema { strict: Some(strict) }) if strict == "prefer"
+    )
+}
+
 /// TS resolveJsonSchemaStrictSampling: Some(true) = emit strict, None = no
 /// constraint, Err = "require" violated.
-pub fn resolve_json_schema_strict(
+fn resolve_json_schema_strict_impl(
     tool: &crate::types::ToolDefinition,
     supports_strict_mode: bool,
+    is_unsupported_keyword: Option<&UnsupportedStrictSchemaKeywordCheck>,
 ) -> Result<Option<bool>, String> {
     let Some(ConstrainedSampling::JsonSchema { strict }) = &tool.constrained_sampling else {
         return Ok(None);
     };
     let require = strict.as_deref() == Some("require");
     if supports_strict_mode {
-        match make_strict_json_schema(&tool.parameters) {
+        match make_strict_json_schema_impl(&tool.parameters, is_unsupported_keyword) {
             Ok(_) => return Ok(Some(true)),
             Err(e) => {
                 if require {
@@ -235,6 +274,21 @@ pub fn resolve_json_schema_strict(
         ));
     }
     Ok(None)
+}
+
+pub fn resolve_json_schema_strict(
+    tool: &crate::types::ToolDefinition,
+    supports_strict_mode: bool,
+) -> Result<Option<bool>, String> {
+    resolve_json_schema_strict_impl(tool, supports_strict_mode, None)
+}
+
+pub fn resolve_json_schema_strict_with(
+    tool: &crate::types::ToolDefinition,
+    supports_strict_mode: bool,
+    is_unsupported_keyword: &UnsupportedStrictSchemaKeywordCheck,
+) -> Result<Option<bool>, String> {
+    resolve_json_schema_strict_impl(tool, supports_strict_mode, Some(is_unsupported_keyword))
 }
 
 /// Resolved grammar constraint for one tool.

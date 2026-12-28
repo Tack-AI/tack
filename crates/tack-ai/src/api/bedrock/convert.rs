@@ -240,6 +240,8 @@ mod tests {
 
     fn model() -> Model {
         Model {
+            rank: None,
+            label: None,
             id: "us.anthropic.claude-sonnet-4-5".into(),
             name: "Claude".into(),
             api: "bedrock-converse-stream".into(),

@@ -31,7 +31,69 @@ use crate::tool::{AgentTool, AgentToolResult, ToolExecutionMode, tool_definition
 /// upstream pi session resumed in tack — are nulled by the next update.
 pub const SYSTEM_PROMPT_SECTION: &str = "system-prompt";
 
+/// Render the model identity section used by the coding-agent system prompt.
+/// Kept here as well as in the app assembly path so an in-run model switch
+/// can patch precisely this late prompt section without rebuilding the
+/// stable prefix (important for prompt caching).
+pub fn render_model_section(model: &Model) -> String {
+    let details = if model.name == model.id {
+        format!("provider: {}", model.provider)
+    } else {
+        format!("id: {}, provider: {}", model.id, model.provider)
+    };
+    format!(
+        "<model>\nYou are powered by the model {} ({details}).\n</model>",
+        model.name
+    )
+}
+
+/// Replace an existing `<model>` section with `model`'s identity. Returns
+/// `None` when the prompt has no model section or it is already current.
+/// App assembly always emits this section; prompts without one retain their
+/// exact legacy text (including exact/custom prompts outside the app paths).
+pub fn replace_model_section(prompt: &str, model: &Model) -> Option<String> {
+    const OPEN: &str = "<model>\n";
+    const CLOSE: &str = "\n</model>";
+    let start = prompt.rfind(OPEN)?;
+    let body_start = start + OPEN.len();
+    let close = prompt[body_start..].find(CLOSE)? + body_start;
+    let end = close + CLOSE.len();
+    let replacement = render_model_section(model);
+    if prompt.get(start..end) == Some(replacement.as_str()) {
+        return None;
+    }
+    let mut updated = String::with_capacity(prompt.len() + replacement.len());
+    updated.push_str(&prompt[..start]);
+    updated.push_str(&replacement);
+    updated.push_str(&prompt[end..]);
+    Some(updated)
+}
+
+fn refresh_model_section(context: &mut AgentContext, model: &Model) -> bool {
+    let Some(prompt) = context.system_prompt.as_deref() else {
+        return false;
+    };
+    let Some(updated) = replace_model_section(prompt, model) else {
+        return false;
+    };
+    context.system_prompt = Some(updated);
+    true
+}
+
 pub type SharedDeferredToolPool = Arc<std::sync::Mutex<Vec<Arc<dyn AgentTool>>>>;
+
+/// The model-issued call that did not resolve to a declared tool.
+#[derive(Debug)]
+pub struct MissingToolCallContext<'a> {
+    pub tool_call_id: &'a str,
+    pub tool_name: &'a str,
+    pub args: &'a Value,
+}
+
+/// Returns an actionable error for a known but undeclared tool. `None`
+/// keeps the loop's standard `Tool <name> not found` diagnostic.
+pub type MissingToolError =
+    Arc<dyn Fn(&MissingToolCallContext<'_>) -> Option<String> + Send + Sync>;
 
 #[derive(Clone)]
 pub struct AgentLoopConfig {
@@ -65,6 +127,10 @@ pub struct AgentLoopConfig {
     /// may replace this snapshot while a run is in flight; activation takes
     /// from the shared pool first. Ordinary callers leave it `None`.
     pub dynamic_tool_pool: Option<SharedDeferredToolPool>,
+    /// Error text for a model call naming a tool outside `context.tools`.
+    /// The tool hooks do not run for that call, and the loop never executes
+    /// or activates the missing tool on the hook's behalf.
+    pub missing_tool_error: Option<MissingToolError>,
     /// Retry-scope cancellation: aborts an in-progress retry backoff without
     /// aborting the run (TS abortRetry). None = no separate retry scope.
     pub retry_cancel: Option<tokio_util::sync::CancellationToken>,
@@ -121,6 +187,10 @@ pub fn agent_loop(
         // Per-run transcript state (upstream #9548): the prompt-section
         // diff and tool-loadout declarations become system messages at the
         // head of the run, recorded in the transcript like any message.
+        // Normalize the late model section before diffing so a caller that
+        // changed models since assembling its prompt still sends and records
+        // exactly one current prompt update.
+        refresh_model_section(&mut context, &config.model);
         let mut prompts = prompts;
         if let Some(update) = system_state_update(&context) {
             prompts.insert(0, update);
@@ -166,6 +236,7 @@ pub fn agent_loop_continue(
     tokio::spawn(async move {
         // Continue still declares transcript state changes (tool loadout or
         // prompt may have changed between runs).
+        refresh_model_section(&mut context, &config.model);
         let mut initial: Vec<AgentMessage> = Vec::new();
         if let Some(update) = system_state_update(&context) {
             initial.push(update);
@@ -811,6 +882,16 @@ async fn run_loop(
                 emit(tx, AgentEvent::TurnStart).await;
             }
 
+            // A model selected by prepareNextTurn or fallback changes only
+            // the late <model> section. Record that patch before the request
+            // so replay, persistence, and full-system extension transforms
+            // all observe the same current identity.
+            if refresh_model_section(&mut context, &config.model)
+                && let Some(update) = system_state_update(&context)
+            {
+                pending_messages.insert(0, update);
+            }
+
             // Inject pending messages before the next assistant response,
             // declaring prompt/tool state changes (upstream
             // declareToolChanges): a system update may be injected even
@@ -888,6 +969,7 @@ async fn run_loop(
                     if let Some(provider) = tack_ai::provider_for(&to) {
                         config.provider = provider;
                     }
+                    config.model = to.clone();
                     let reason = message.error_message.clone().unwrap_or_default();
                     new_messages.push(AgentMessage::Assistant(message.clone()));
                     emit(
@@ -1575,8 +1657,18 @@ async fn prepare_tool_call_inner(
     let tool_name = tool_name.as_str();
     let arguments_error = arguments_error.as_deref();
     let Some(tool) = context.tools.iter().find(|t| t.name() == tool_name) else {
+        let missing = MissingToolCallContext {
+            tool_call_id,
+            tool_name,
+            args: raw_args,
+        };
+        let error = config
+            .missing_tool_error
+            .as_ref()
+            .and_then(|hook| hook(&missing))
+            .unwrap_or_else(|| format!("Tool {tool_name} not found"));
         return Preparation::Immediate {
-            result: error_tool_result(format!("Tool {tool_name} not found")),
+            result: error_tool_result(error),
             is_error: true,
         };
     };
@@ -2139,6 +2231,8 @@ mod channel_tests {
 
     fn test_model() -> Model {
         Model {
+            rank: None,
+            label: None,
             id: "mock".into(),
             name: "Mock".into(),
             api: "mock".into(),

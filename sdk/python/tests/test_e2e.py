@@ -80,6 +80,13 @@ class E2ETest(unittest.IsolatedAsyncioTestCase):
         await host.call("shutdown", None)
         await serve
 
+    async def test_handshake_accepts_3_3_host_without_sdk_constant(self):
+        host, serve, _ = await self.spawn(echo_plugin())
+        result = await host.call("initialize", {**init_params(), "protocolVersion": "3.3.0"})
+        self.assertEqual(result["plugin"]["name"], "test-plugin")
+        await host.call("shutdown", None)
+        await serve
+
     async def test_handshake_rejects_incompatible_version(self):
         host, serve, w1 = await self.spawn(echo_plugin())
         with self.assertRaises(PeerError) as raised:
@@ -209,13 +216,35 @@ class E2ETest(unittest.IsolatedAsyncioTestCase):
 
         async def host_handler(method, params):
             requests.append((method, params))
-            if method == "session/appendEntry":
+            if method in ("session/appendEntry", "session/appendUsage"):
                 return None
             raise PeerError(ERR_METHOD_NOT_FOUND, f"unknown {method}")
 
         async def append(params, cx):
             await cx.host.append_entry("example.custom", {"value": 42})
             await cx.host.append_entry("example.empty")
+            await cx.host.append_usage(
+                {
+                    "kind": "subagent",
+                    "provider": "openai",
+                    "model": "child-model",
+                    "usage": {
+                        "input": 10,
+                        "output": 20,
+                        "cacheRead": 30,
+                        "cacheWrite": 40,
+                        "totalTokens": 100,
+                        "cost": {
+                            "input": 0.1,
+                            "output": 0.2,
+                            "cacheRead": 0.3,
+                            "cacheWrite": 0.4,
+                            "total": 1.0,
+                        },
+                    },
+                    "note": "reviewer",
+                }
+            )
             return text_output("appended")
 
         plugin = Plugin("entry-writer").tool(
@@ -240,6 +269,29 @@ class E2ETest(unittest.IsolatedAsyncioTestCase):
                     {"customType": "example.custom", "data": {"value": 42}},
                 ),
                 ("session/appendEntry", {"customType": "example.empty"}),
+                (
+                    "session/appendUsage",
+                    {
+                        "kind": "subagent",
+                        "provider": "openai",
+                        "model": "child-model",
+                        "usage": {
+                            "input": 10,
+                            "output": 20,
+                            "cacheRead": 30,
+                            "cacheWrite": 40,
+                            "totalTokens": 100,
+                            "cost": {
+                                "input": 0.1,
+                                "output": 0.2,
+                                "cacheRead": 0.3,
+                                "cacheWrite": 0.4,
+                                "total": 1.0,
+                            },
+                        },
+                        "note": "reviewer",
+                    },
+                ),
             ],
         )
         await host.call("shutdown", None)

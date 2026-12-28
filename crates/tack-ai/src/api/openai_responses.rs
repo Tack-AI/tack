@@ -1590,6 +1590,8 @@ mod tests {
 
     fn model(id: &str, provider: &str, api: &str) -> Model {
         Model {
+            rank: None,
+            label: None,
             id: id.to_string(),
             name: id.to_string(),
             api: api.to_string(),

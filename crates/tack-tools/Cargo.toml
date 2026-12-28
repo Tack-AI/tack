@@ -25,6 +25,7 @@ tracing.workspace = true
 globset.workspace = true
 dirs.workspace = true
 regex.workspace = true
+unicode-normalization = "0.1"
 chrono.workspace = true
 grep-matcher = "0.1"
 base64.workspace = true

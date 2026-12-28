@@ -111,7 +111,8 @@ impl PeerHandler for TuiExtServices {
             | "ui/input"
             | "session/get"
             | "session/sendUserMessage"
-            | "session/appendEntry" => {
+            | "session/appendEntry"
+            | "session/appendUsage" => {
                 let (tx, rx) = oneshot::channel();
                 self.tx
                     .send(crate::tui::AppEvent::ExtUiRequest(ExtUiRequest {

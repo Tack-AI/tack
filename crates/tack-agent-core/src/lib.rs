@@ -9,7 +9,10 @@ pub mod hooks;
 pub mod message;
 pub mod tool;
 
-pub use agent_loop::{AgentContext, AgentLoopConfig, agent_loop, agent_loop_continue};
+pub use agent_loop::{
+    AgentContext, AgentLoopConfig, MissingToolCallContext, MissingToolError, agent_loop,
+    agent_loop_continue, render_model_section,
+};
 pub use event::AgentEvent;
 pub use extension::{Extension, HooksChain};
 pub use hooks::{

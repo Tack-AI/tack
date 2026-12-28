@@ -161,6 +161,47 @@ pub fn export_html(session: &SessionManager, target: &std::path::Path) -> anyhow
     }
 
     let title = session.session_id();
+    // Usage records are accounting metadata, not chat/transcript messages.
+    // Export them in a separate appendix so delegated cost remains visible
+    // without changing the model-visible projection used above.
+    let mut usage_rows = String::new();
+    for entry in session.build_session_path() {
+        let tack_session::SessionEntry::Usage {
+            kind,
+            provider,
+            model,
+            usage,
+            note,
+            ..
+        } = entry
+        else {
+            continue;
+        };
+        usage_rows.push_str(&format!(
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>${:.4}</td><td>{}</td></tr>\n",
+            html_escape(&kind),
+            html_escape(&provider),
+            html_escape(&model),
+            usage.input,
+            usage.output,
+            usage.total_tokens,
+            usage.cost.total,
+            html_escape(note.as_deref().unwrap_or("")),
+        ));
+    }
+    let usage_appendix = if usage_rows.is_empty() {
+        String::new()
+    } else {
+        let totals = session.session_totals();
+        format!(
+            "<aside class=\"usage\"><h2>Recorded usage</h2>\
+             <p>Session total: {} tokens · ${:.4}</p>\
+             <table><thead><tr><th>Kind</th><th>Provider</th><th>Model</th>\
+             <th>Input</th><th>Output</th><th>Total tokens</th><th>Cost</th><th>Note</th></tr></thead>\
+             <tbody>{usage_rows}</tbody></table></aside>",
+            totals.total_tokens, totals.cost.total
+        )
+    };
     let doc = format!(
         "<!doctype html>\n<html><head><meta charset=\"utf-8\">\n\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
@@ -183,7 +224,8 @@ pub fn export_html(session: &SessionManager, target: &std::path::Path) -> anyhow
          a {{ color: #58a6ff; }}\n\
          blockquote {{ border-left: 3px solid #30363d; margin-left: 0; padding-left: 12px; color: #8b949e; }}\n\
          table {{ border-collapse: collapse; }} td, th {{ border: 1px solid #30363d; padding: 4px 10px; }}\n\
-         </style></head><body>\n{body}\n</body></html>\n"
+         .usage {{ margin-top: 28px; color: #c9d1d9; }} .usage table {{ font-size: 13px; }}\n\
+         </style></head><body>\n<main>{body}</main>\n{usage_appendix}\n</body></html>\n"
     );
     std::fs::write(target, doc).with_context(|| format!("write {}", target.display()))
 }
@@ -285,4 +327,46 @@ pub(crate) fn context_segment_chars(
         }
     }
     segments
+}
+
+#[cfg(test)]
+mod usage_export_tests {
+    #![allow(clippy::unwrap_used)]
+
+    #[test]
+    fn external_usage_is_an_appendix_not_a_transcript_message() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut session = tack_session::SessionManager::in_memory(tmp.path());
+        session
+            .append_message(tack_agent_core::AgentMessage::user("visible transcript"))
+            .unwrap();
+        let context_len = session.build_session_context().messages.len();
+        let mut usage = tack_ai::Usage::zero();
+        usage.input = 40;
+        usage.output = 10;
+        usage.total_tokens = 50;
+        usage.cost.total = 0.25;
+        session
+            .append_usage(
+                "subagent",
+                "child-provider",
+                "child-model",
+                usage,
+                Some("reviewer".into()),
+            )
+            .unwrap();
+        assert_eq!(session.build_session_context().messages.len(), context_len);
+
+        let target = tmp.path().join("session.html");
+        super::export_html(&session, &target).unwrap();
+        let html = std::fs::read_to_string(target).unwrap();
+        let (main, appendix) = html.split_once("<aside class=\"usage\">").unwrap();
+        assert!(main.contains("visible transcript"));
+        assert!(!main.contains("child-provider"));
+        assert!(appendix.contains("subagent"));
+        assert!(appendix.contains("child-provider"));
+        assert!(appendix.contains("child-model"));
+        assert!(appendix.contains("50 tokens · $0.2500"));
+        assert!(appendix.contains("reviewer"));
+    }
 }

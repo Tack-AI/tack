@@ -44,7 +44,16 @@ Once started, the 15-second-bounded refresh is detached from the caller, so a
 cancelled request cannot lose a rotated refresh token. Graceful exits wait for
 started refreshes, and the commit check never overwrites a newer login or
 resurrects a logout. `tack auth-status` shows each provider's credential type
-and expiry.
+and expiry. Radius credentials additionally record their issuing gateway:
+changing `RADIUS_GATEWAY_URL` requires signing in again instead of forwarding
+the old gateway's access or refresh token to the new one.
+
+## Active model in the system prompt
+
+Every provider request carries a late `<model>` section with the active model's
+name, id, and provider. Model switches and fallback replace only that section,
+leaving the stable prompt prefix intact; extensions observe the same current
+identity as the provider.
 
 ## Custom providers (models.json)
 
@@ -68,7 +77,10 @@ and expiry.
 `apiKey` also supports the `!command` form: execute the command and use its
 stdout as the key (same behavior as TS pi). Catalogs probed from local
 providers are sparsely merged with models.json fields such as
-`contextWindow` (models.json wins).
+`contextWindow` (models.json wins). A model may also set `label` (shown and
+searched in `/model` and `tack models`) and `rank` (lower values sort first;
+each level adds a five-point fuzzy-search penalty so secondary entries do
+not hide strong textual matches).
 
 For `openai-completions` models, these compatibility overrides are available:
 

@@ -797,15 +797,16 @@ impl Agent for TackAcpAgent {
         let agent_dir = tack_session::default_agent_dir();
         let bridge_state = crate::ext_provider_bridge::ProviderBridgeState::shared();
         let sampling_llm = crate::mcp_sampling::SharedSamplingLlm::default();
+        let ext_services = crate::ext_headless::HeadlessExtServices::new(
+            "acp",
+            crate::project_trust::is_trusted(&cwd, &agent_dir),
+            bridge_state.clone(),
+        );
         let extensions = crate::extension_host::ExtensionManager::load(
             &cwd,
             &agent_dir,
             "acp",
-            crate::ext_headless::HeadlessExtServices::new(
-                "acp",
-                crate::project_trust::is_trusted(&cwd, &agent_dir),
-                bridge_state.clone(),
-            ),
+            ext_services.clone(),
             self.settings.extension_lock_required,
             crate::mcp_config::plugin_mcp_callbacks(
                 &self.settings,
@@ -865,6 +866,10 @@ impl Agent for TackAcpAgent {
         self.sessions
             .borrow_mut()
             .insert(session_id.clone(), state.clone());
+        #[cfg(feature = "ext")]
+        ext_services.session_control().set_appender(Arc::new(
+            crate::ext_headless::SharedSessionEntryAppender::new(state.session.clone()),
+        ));
         // tack-ext: sessionStart lifecycle event.
         state
             .extensions
@@ -927,15 +932,16 @@ impl Agent for TackAcpAgent {
                 let agent_dir = tack_session::default_agent_dir();
                 let bridge_state = crate::ext_provider_bridge::ProviderBridgeState::shared();
                 let sampling_llm = crate::mcp_sampling::SharedSamplingLlm::default();
+                let ext_services = crate::ext_headless::HeadlessExtServices::new(
+                    "acp",
+                    crate::project_trust::is_trusted(&cwd, &agent_dir),
+                    bridge_state.clone(),
+                );
                 let extensions = crate::extension_host::ExtensionManager::load(
                     &cwd,
                     &agent_dir,
                     "acp",
-                    crate::ext_headless::HeadlessExtServices::new(
-                        "acp",
-                        crate::project_trust::is_trusted(&cwd, &agent_dir),
-                        bridge_state.clone(),
-                    ),
+                    ext_services.clone(),
                     self.settings.extension_lock_required,
                     crate::mcp_config::plugin_mcp_callbacks(
                         &self.settings,
@@ -984,6 +990,10 @@ impl Agent for TackAcpAgent {
                 self.sessions
                     .borrow_mut()
                     .insert(session_key.clone(), state.clone());
+                #[cfg(feature = "ext")]
+                ext_services.session_control().set_appender(Arc::new(
+                    crate::ext_headless::SharedSessionEntryAppender::new(state.session.clone()),
+                ));
                 state
                     .extensions
                     .lock()
@@ -1055,6 +1065,17 @@ impl Agent for TackAcpAgent {
                 .await;
         }
 
+        // Snapshot the per-turn model before assembling the prompt: the
+        // identity section, provider request, compaction settings, and
+        // sampling stack must all describe this same selection even when a
+        // client switches models between prompt turns.
+        let turn_model = state
+            .model
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let turn_thinking = *state.thinking.lock().unwrap_or_else(|e| e.into_inner());
+
         let mut system_prompt = {
             let session = state.session.lock().await;
             let cwd = session.cwd().to_path_buf();
@@ -1066,6 +1087,7 @@ impl Agent for TackAcpAgent {
                 &agent_dir,
                 &self.settings,
                 None,
+                Some(&turn_model),
                 &tools,
                 &crate::cli_flags::CliFlags::default(),
             )
@@ -1175,14 +1197,6 @@ impl Agent for TackAcpAgent {
             ext_sink,
         ));
 
-        // Per-turn model/thinking from the session state (set_model /
-        // set_config_option may have changed them).
-        let turn_model = state
-            .model
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let turn_thinking = *state.thinking.lock().unwrap_or_else(|e| e.into_inner());
         // Late-bound MCP sampling (plugin MCP servers) resolves the shared
         // cell per request — publish this turn's stack so a set_model
         // since the last turn is picked up.
@@ -1267,6 +1281,10 @@ impl Agent for TackAcpAgent {
                 &self.settings.fallback_models,
                 &turn_model,
                 &tack_session::default_agent_dir(),
+            ),
+            missing_tool_error: crate::cli_flags::deferred_tool_missing_error(
+                &tool_pool,
+                &dynamic_tool_pool,
             ),
             tool_pool,
             dynamic_tool_pool,
@@ -1574,6 +1592,8 @@ mod tests {
 
     fn test_model() -> tack_ai::Model {
         tack_ai::Model {
+            rank: None,
+            label: None,
             id: "mock".into(),
             name: "Mock".into(),
             api: "mock".into(),

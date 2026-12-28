@@ -71,6 +71,22 @@ pub struct ResolvedAuth {
     pub base_url: Option<String>,
 }
 
+/// Internal backchannel for OAuth flows whose legacy `to_auth` method cannot
+/// return `Result`. The provider consumes this before doing URL discovery or
+/// sending a request. In particular, a Radius gateway mismatch must not turn
+/// into a bearer request to the wrong issuer.
+pub(crate) const OAUTH_REQUEST_ERROR_HEADER: &str = "x-tack-internal-oauth-error";
+
+impl ResolvedAuth {
+    pub(crate) fn request_error(message: String) -> Self {
+        Self {
+            api_key: None,
+            headers: BTreeMap::from([(OAUTH_REQUEST_ERROR_HEADER.to_string(), message)]),
+            base_url: None,
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum OAuthError {
     #[error("OAuth HTTP error: {0}")]

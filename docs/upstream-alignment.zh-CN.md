@@ -11,9 +11,9 @@
 | --- | --- |
 | 上游仓库 | `/data/github/pi`（origin: earendil-works/pi） |
 | 对齐到的 commit | `10d1ad621f9dc4b6c441221f14057a770d1d0fa2`（2026-09-21，`feat: add transactional replicated state`） |
-| 已审阅到的 commit | `57310f8ce8c74b65ce93af5e6825fcb4ad60c52a`（2026-11-29，`feat(mcp): hooks for MCP extensions on the stateless revision`） |
+| 已审阅到的 commit | `295ba95efc37`（2026-12-26，`fix(pi-roam): the rc-scratch recipe's icon is one of Pi Roam's set`） |
 | 对齐日期 | 2026-09-21 |
-| Tack 版本 | v1.0.22+（未发布） |
+| Tack 版本 | v1.0.25+（未发布） |
 | 范围决策 | 不开发 Code Mode（2026-11-28）；见 2026-11-28 预审 |
 
 ## 同步流程
@@ -30,8 +30,36 @@
 3. 落地项完成后更新本文档基线与条目状态。
 4. 模型目录（`crates/tack-ai/catalog.json`）从已发布的 `@earendil-works/pi-ai`
    npm 包转换（`npm pack @earendil-works/pi-ai@latest`，数据在
-   `dist/providers/data/*.json`），注意发布后合入的路由规则需手工叠加
+   `dist/providers/data/*.json`）。运行
+   `python3 scripts/refresh-catalog.py /path/to/package/dist/providers/data`
+   即可确定性重建。转换器只保留已实现 API 的 chat 模型，逐项报告跳过的
+   classifier/image/不支持协议，并为每个 OpenAI-completions 模型显式写入
+   `supportsStrictMode`。注意发布后合入的路由规则需手工叠加
    （见 2026-09-08 的 Copilot 条目）。
+
+## 2026-12-28 上游落地（v1.8.0–v1.12.0）
+
+本次针对性审阅至 `295ba95efc37`，并使用 pi-ai 1.12 发布数据。这是主线功能与
+正确性落地，不是对 Pi Roam、chord、durable 或实验提交的逐条全量审阅。
+Code Mode 继续不在范围内。
+
+| 上游 commit / 数据 | Tack 落地 |
+| --- | --- |
+| `a9ee7a3580`、`5531da4d6b`、`4bd98dd630`、`b9aae35961` | OpenAI reasoning 签名/index、URL-safe Gemini 签名、OpenRouter native stop reason，以及 output limit 变化时保持 Codex continuation。 |
+| `db5ee1b18e`、`e67240c1fb`、`84975815b4`、`e2e8a4fb23`、`4240517b50` | 精确的 retry/overflow 补充与 Groq 非 strict 工具。 |
+| `a777bd5ff2` | Radius 凭据记录签发 gateway，并在任何网络 I/O 前拒绝跨 gateway 使用 token。 |
+| `0f4cef67ba`、`ab4f5645a9` | 有界 Claude strict-prefer 回退，以及目录驱动的 Gemini thinking/tool-call-ID 行为。 |
+| pi-ai 1.12 | 确定性转换为 42 个 provider、1762 个 chat 模型；明确排除 122 个 classifier、92 个 image 与 5 个 Google Interactions 条目。默认模型跟随 coding-agent 当前表。 |
+| `c97567e53d`、`9a71cb5697`、`ab248388f6` | deferred pool 的可操作 missing-tool 错误，以及每次请求靠后的 `<model>` 提示段。 |
+| `49e0b00656` | tack-RPC 3.3 `session/appendUsage`、v3 usage entry 与 v4 ledger 映射，内建 subagent 用量进入 totals/stats/export。 |
+| `119d5c9e15`、`9171697c0d` | OSC 8 本地文件链接与 `markdown.showLinkUrls`；内嵌 `mcp.json` schema 和 `tack mcp schema`。 |
+| `266d816b65`、`6e65e748cd`、`93b64ba7fd`、`1de78bdf0c` | llama.cpp 模板 effort levels 与通用模型 `label`/`rank`；不加入 llama preset/draft 分类。 |
+| `daedfce412`、`771646c50f` | 按成本调节的内容帧与增量 Editor 布局。未变化行/组件与 undo 上限本地已有；审查发现的 resize/cursor wrap 行数问题也已修复并补测试。 |
+| `74be1a0143`、`b6ec420980`、`0eff2eb149`、`d1c51309ef` | 原路径优先的文件查找、完整 Unicode NFD、`file://` 解码与图片来源命名。上游 `@` 补全插入普通路径的改动刻意不复制，因为 tack 用 `@path` 表示附件。 |
+
+Pi Roam、kept terminals、远程 HTTP、Google AI Ultra、classifier/image
+registry 与 Code Mode 都是独立产品项目，不属于本次落地。对齐基线不变，
+这里只更新已审阅位置。
 
 ## 2026-11-28 上游增量预审（9c4652688 → 356d346e4）
 

@@ -537,10 +537,12 @@ fn capture_continuation(full_body: &Value, terminal_event: &Value) -> Option<Con
 
 /// Port of TS `buildCachedWebSocketRequestBody` /
 /// `getCachedWebSocketInputDelta`: when the request matches the continuation
-/// baseline (everything but `input`/`previous_response_id` equal, current
-/// input prefixed by last input + last response items), collapse the body to
-/// `previous_response_id` + delta input. A mismatch clears the continuation
-/// (TS sets `entry.continuation = undefined`).
+/// baseline (everything but `input`/`previous_response_id`/
+/// `max_output_tokens` equal, current input prefixed by last input + last
+/// response items), collapse the body to `previous_response_id` + delta input.
+/// `max_output_tokens` only limits the new response, so the outgoing body
+/// retains its new value. A mismatch clears the continuation (TS sets
+/// `entry.continuation = undefined`).
 fn apply_cached_continuation(slot: &mut Option<Continuation>, full_body: &Value) -> String {
     let Some(cont) = slot.take() else {
         return full_body.to_string();
@@ -563,6 +565,7 @@ fn input_delta(body: &Value, cont: &Continuation) -> Option<Vec<Value>> {
         if let Value::Object(map) = &mut value {
             map.remove("input");
             map.remove("previous_response_id");
+            map.remove("max_output_tokens");
         }
         value
     }
@@ -773,6 +776,7 @@ pub async fn spawn_producer(
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    use serde_json::json;
     use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
     use tokio::net::TcpListener;
@@ -812,6 +816,51 @@ mod tests {
                 .unwrap()
                 .contains("cap-test-not-recorded")
         );
+    }
+
+    #[test]
+    fn continuation_ignores_max_output_tokens_but_sends_the_new_limit() {
+        let first_input = json!({
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "turn 0"}],
+        });
+        let response_item = json!({
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "hi"}],
+        });
+        let first = json!({
+            "model": "gpt-test",
+            "input": [first_input.clone()],
+            "max_output_tokens": 1024,
+        });
+        let second = json!({
+            "model": "gpt-test",
+            "input": [
+                first_input,
+                response_item.clone(),
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "turn 1"}],
+                }
+            ],
+            "max_output_tokens": 512,
+        });
+        let mut continuation = Some(Continuation {
+            last_request_body: first,
+            last_response_id: "resp_1".to_string(),
+            last_response_items: vec![response_item],
+        });
+
+        let body: Value =
+            serde_json::from_str(&apply_cached_continuation(&mut continuation, &second)).unwrap();
+        assert_eq!(body["previous_response_id"], json!("resp_1"));
+        assert_eq!(body["max_output_tokens"], json!(512));
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input.len(), 1);
+        assert_eq!(input[0]["content"][0]["text"], json!("turn 1"));
     }
 
     #[derive(Clone, Copy, PartialEq)]

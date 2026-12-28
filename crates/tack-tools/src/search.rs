@@ -9,7 +9,7 @@ use serde_json::Value;
 use tack_agent_core::{AgentTool, AgentToolResult};
 use tokio_util::sync::CancellationToken;
 
-use crate::path_utils::resolve_to_cwd;
+use crate::path_utils::resolve_read_path;
 use crate::services::ToolServices;
 use crate::truncate::{DEFAULT_MAX_BYTES, format_size, truncate_head, truncate_line};
 
@@ -278,7 +278,8 @@ impl AgentTool for GrepTool {
             return Err("Operation aborted".to_string());
         }
 
-        let search_path = resolve_to_cwd(params.path.as_deref().unwrap_or("."), &self.services.cwd);
+        let search_path =
+            resolve_read_path(params.path.as_deref().unwrap_or("."), &self.services.cwd);
         if !search_path.exists() {
             return Err(format!("Path not found: {}", search_path.display()));
         }
@@ -492,7 +493,8 @@ impl AgentTool for FindTool {
     ) -> Result<AgentToolResult, String> {
         let params: FindParams =
             serde_json::from_value(params).map_err(|e| format!("invalid find params: {e}"))?;
-        let search_path = resolve_to_cwd(params.path.as_deref().unwrap_or("."), &self.services.cwd);
+        let search_path =
+            resolve_read_path(params.path.as_deref().unwrap_or("."), &self.services.cwd);
         if !search_path.exists() {
             return Err(format!("Path not found: {}", search_path.display()));
         }
@@ -632,7 +634,7 @@ impl AgentTool for LsTool {
     ) -> Result<AgentToolResult, String> {
         let params: LsParams =
             serde_json::from_value(params).map_err(|e| format!("invalid ls params: {e}"))?;
-        let dir_path = resolve_to_cwd(params.path.as_deref().unwrap_or("."), &self.services.cwd);
+        let dir_path = resolve_read_path(params.path.as_deref().unwrap_or("."), &self.services.cwd);
         if !dir_path.exists() {
             return Err(format!("Path not found: {}", dir_path.display()));
         }

@@ -186,6 +186,8 @@ mod tests {
 
     fn model() -> Model {
         Model {
+            rank: None,
+            label: None,
             id: "m".into(),
             name: "m".into(),
             api: "x".into(),

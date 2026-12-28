@@ -894,6 +894,8 @@ mod tests {
 
     fn deepseek_model(thinking_level_map: Option<BTreeMap<String, Option<String>>>) -> Model {
         Model {
+            rank: None,
+            label: None,
             id: "deepseek-reasoner".into(),
             name: "deepseek-reasoner".into(),
             api: "openai-completions".into(),

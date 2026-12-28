@@ -39,7 +39,7 @@ impl PeerHandler for HostStub {
             method::UI_NOTIFY => Ok(Value::Null),
             method::UI_SELECT => Ok(json!("b")),
             method::UI_CONFIRM => Ok(json!(true)),
-            method::SESSION_APPEND_ENTRY => Ok(Value::Null),
+            method::SESSION_APPEND_ENTRY | method::SESSION_APPEND_USAGE => Ok(Value::Null),
             method::SESSION_GET => Ok(json!({
                 "sessionId": "s-1", "mode": "tui", "cwd": "/tmp", "trusted": true,
                 "messageCount": 3
@@ -537,6 +537,30 @@ async fn plugin_appends_custom_session_entries() {
                 host.append_entry("example.empty", None)
                     .await
                     .map_err(tack_ext_sdk::Error::from)?;
+                host.append_usage(tack_ext_sdk::AppendUsageParams {
+                    kind: "subagent".to_string(),
+                    provider: "openai".to_string(),
+                    model: "child-model".to_string(),
+                    usage: tack_ext_sdk::Usage {
+                        input: 10,
+                        output: 20,
+                        cache_read: 30,
+                        cache_write: 40,
+                        cache_write1h: None,
+                        reasoning: None,
+                        total_tokens: 100,
+                        cost: tack_ext_sdk::UsageCost {
+                            input: 0.1,
+                            output: 0.2,
+                            cache_read: 0.3,
+                            cache_write: 0.4,
+                            total: 1.0,
+                        },
+                    },
+                    note: Some("reviewer".to_string()),
+                })
+                .await
+                .map_err(tack_ext_sdk::Error::from)?;
                 Ok(text_output("appended"))
             },
         )
@@ -565,6 +589,23 @@ async fn plugin_appends_custom_session_entries() {
             &json!({"customType": "example.custom", "data": {"value": 42}}),
             &json!({"customType": "example.empty"}),
         ]
+    );
+    let usage: Vec<_> = requests
+        .iter()
+        .filter(|(rpc_method, _)| rpc_method == method::SESSION_APPEND_USAGE)
+        .map(|(_, params)| params)
+        .collect();
+    assert_eq!(
+        usage,
+        vec![&json!({
+            "kind": "subagent", "provider": "openai", "model": "child-model",
+            "usage": {
+                "input": 10, "output": 20, "cacheRead": 30, "cacheWrite": 40,
+                "totalTokens": 100,
+                "cost": {"input": 0.1, "output": 0.2, "cacheRead": 0.3, "cacheWrite": 0.4, "total": 1.0}
+            },
+            "note": "reviewer"
+        })]
     );
 }
 

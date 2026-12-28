@@ -41,5 +41,9 @@ harness = false
 name = "keys"
 harness = false
 
+[[bench]]
+name = "editor"
+harness = false
+
 [lints]
 workspace = true

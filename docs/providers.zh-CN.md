@@ -41,7 +41,15 @@ URL/code，或使用 `--device-code`。
 无关凭据写入互相丢失。刷新请求以 15 秒为限，开始后就与调用方分离，调用方
 取消也不会丢掉轮换后的 refresh token；正常退出会等待已启动的刷新。提交前
 再次比较当前凭据，绝不覆盖更新的登录结果，也不会在注销后复活旧授权。
-`tack auth-status` 显示每个 provider 的凭据类型和过期时间。
+`tack auth-status` 显示每个 provider 的凭据类型和过期时间。Radius 凭据还会记录
+签发 gateway：修改 `RADIUS_GATEWAY_URL` 后必须重新登录，不会把旧 gateway 的
+access/refresh token 转发给新 gateway。
+
+## 系统提示中的当前模型
+
+每次 provider 请求都带一个靠后的 `<model>` 段，包含当前模型的 name、id 与
+provider。模型切换和 fallback 只替换这一段，保持稳定提示前缀不变；扩展与
+provider 看到的是同一份当前模型身份。
 
 ## 自定义 provider（models.json）
 
@@ -64,7 +72,9 @@ URL/code，或使用 `--device-code`。
 
 `apiKey` 还支持 `!command` 形式：执行该命令并把 stdout 作为 key（与
 TS pi 行为一致）。本地 provider 探测到的目录与 models.json 的
-`contextWindow` 等字段做稀疏合并（models.json 优先）。
+`contextWindow` 等字段做稀疏合并（models.json 优先）。模型还可设置 `label`
+（在 `/model` 与 `tack models` 中展示并参与搜索）和 `rank`（数值越小越靠前；
+每级为模糊搜索增加 5 分惩罚，使次要条目不会盖过强文本匹配）。
 
 `openai-completions` 模型支持以下兼容覆盖项：
 
